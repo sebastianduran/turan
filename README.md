@@ -167,8 +167,8 @@ RUST_LOG = "debug"
 
 ```bash
 cd editors/vscode
-npm install && npm run package   # genera turan-0.1.0.vsix
-code --install-extension turan-0.1.0.vsix
+npm install && npm run package   # genera turan-0.2.0.vsix
+code --install-extension turan-0.2.0.vsix
 ```
 
 ## Arquitectura

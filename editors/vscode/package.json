@@ -2,7 +2,7 @@
   "name": "turan",
   "displayName": "turan — Agentes de IA",
   "description": "Visualiza y lanza tus agentes de IA (Claude Code, Codex, OpenCode, Gemini, Qwen…) y abre la terminal turan con workspaces.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "turan",
   "license": "MIT",
   "repository": {
