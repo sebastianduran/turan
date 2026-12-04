@@ -55,8 +55,10 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
       - run: npm install
       - run: npm run compile

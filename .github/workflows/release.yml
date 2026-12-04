@@ -44,7 +44,7 @@ jobs:
           cp README.md LICENSE dist/
           cd dist
           if [ "${{ matrix.os }}" = "windows-latest" ]; then 7z a ../$name.zip .; else tar czf ../$name.tar.gz .; fi
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: turan-*
 
@@ -66,10 +66,12 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
       - run: npm install && npm run package
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: editors/vscode/*.vsix
