@@ -618,8 +618,8 @@ impl App {
                 p.filter.pop();
                 p.sel = 0;
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                p.filter.push(c);
+            _ if keys::text_char(&k).is_some() => {
+                p.filter.extend(keys::text_char(&k));
                 p.sel = 0;
             }
             _ => {}
@@ -640,8 +640,8 @@ impl App {
                 i.buf.pop();
                 self.mode = Mode::Input(i);
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                i.buf.push(c);
+            _ if keys::text_char(&k).is_some() => {
+                i.buf.extend(keys::text_char(&k));
                 self.mode = Mode::Input(i);
             }
             _ => self.mode = Mode::Input(i),

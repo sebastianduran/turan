@@ -50,7 +50,36 @@ pub fn ctrl_byte(c: char) -> Option<u8> {
     }
 }
 
+/// Carácter escrito con AltGr. Windows lo entrega como Ctrl+Alt+carácter ya compuesto
+/// (`@`, `#`, `€`, `[`, `{`, `\`, `|`, `~`…); Ctrl+Alt+letra o dígito sigue siendo un atajo.
+pub fn altgr_char(k: &KeyEvent) -> Option<char> {
+    let m = k.modifiers;
+    match k.code {
+        KeyCode::Char(c)
+            if m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::ALT)
+                && !c.is_ascii_alphanumeric()
+                && !c.is_control() =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }
+}
+
+/// Tecla que escribe texto: sin Ctrl, o con AltGr.
+pub fn text_char(k: &KeyEvent) -> Option<char> {
+    match k.code {
+        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => Some(c),
+        _ => altgr_char(k),
+    }
+}
+
 pub fn key_to_bytes(k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    if let Some(c) = altgr_char(&k) {
+        let mut b = [0u8; 4];
+        return Some(c.encode_utf8(&mut b).as_bytes().to_vec());
+    }
     let m = k.modifiers;
     let ctrl = m.contains(KeyModifiers::CONTROL);
     let alt = m.contains(KeyModifiers::ALT);
@@ -138,6 +167,29 @@ mod tests {
         assert_eq!(
             key_to_bytes(key(KeyCode::Char('ñ'), KeyModifiers::NONE), false),
             Some("ñ".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn altgr() {
+        let ca = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for c in ['@', '#', '€', '[', ']', '{', '}', '\\', '|', '~', '¬'] {
+            let mut b = [0u8; 4];
+            assert_eq!(
+                key_to_bytes(key(KeyCode::Char(c), ca), false),
+                Some(c.encode_utf8(&mut b).as_bytes().to_vec()),
+                "AltGr {c}"
+            );
+            assert_eq!(text_char(&key(KeyCode::Char(c), ca)), Some(c));
+        }
+        // Ctrl+Alt+letra sigue siendo ESC + Ctrl+letra.
+        assert_eq!(
+            key_to_bytes(key(KeyCode::Char('x'), ca), false),
+            Some(vec![0x1b, 0x18])
+        );
+        assert_eq!(
+            text_char(&key(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            None
         );
     }
 }
