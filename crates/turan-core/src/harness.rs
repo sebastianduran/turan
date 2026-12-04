@@ -141,7 +141,13 @@ pub fn builtin() -> Vec<Harness> {
             &["@anthropic-ai/claude-code"],
         )
         // App de escritorio de Claude (no es el CLI).
-        .excluding(&["/windowsapps/claude_", "/anthropicclaude/", "/claude.app/"]),
+        .excluding(&[
+            "/windowsapps/claude_",
+            "/anthropicclaude/",
+            "/claude.app/",
+            // macOS: la app guarda su copia del CLI en Application Support.
+            "/library/application support/claude/",
+        ]),
         Harness::new(
             "codex",
             "OpenAI Codex",
@@ -264,6 +270,11 @@ mod tests {
         let codex = builtin().into_iter().find(|h| h.id == "codex").unwrap();
         assert!(!codex.matches("codex.exe", &["codex".into(), "app-server".into()]));
         assert!(codex.matches("codex.exe", &["codex".into(), "--full-auto".into()]));
+        // macOS
+        let mac = "/Users/x/Library/Application Support/Claude/claude-code/2.1.0/claude";
+        assert!(!claude().matches(mac, &[mac.into()]));
+        assert!(!codex.matches("/Applications/Codex.app/Contents/Resources/codex", &[]));
+        assert!(claude().matches("/opt/homebrew/bin/claude", &["claude".into()]));
     }
 
     #[test]

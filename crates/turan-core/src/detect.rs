@@ -10,7 +10,7 @@ use crate::paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -104,12 +104,18 @@ impl Detector {
     }
 
     pub fn scan(&mut self, panes: &[PaneRef]) -> Vec<AgentInfo> {
+        // Solo lo que se usa: sin E/S de disco (en macOS es un proc_pid_rusage por proceso en
+        // cada pasada), raíz, entorno ni usuario. argv, ejecutable y cwd se leen una vez por
+        // proceso (en macOS son llamadas sysctl/proc_pidinfo; en Windows, leer su memoria).
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::everything()
-                .without_environ()
-                .without_user(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cwd(UpdateKind::OnlyIfNotSet),
         );
         let now = events::now_secs();
         let recent = events::read_recent(6 * 3600);

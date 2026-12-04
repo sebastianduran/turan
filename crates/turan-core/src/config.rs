@@ -115,6 +115,15 @@ fn default_shell() -> (String, Vec<String>) {
 
 #[cfg(not(windows))]
 fn default_shell() -> (String, Vec<String>) {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    // Sin $SHELL (p. ej. lanzado desde launchd): el shell por defecto de cada sistema.
+    let fallback = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/bash"
+    };
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.into());
     (shell, vec!["-l".into()])
 }

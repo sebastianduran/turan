@@ -63,14 +63,27 @@ powershell -ExecutionPolicy Bypass -File bench\run.ps1 -Runs 5
 
 ## Instalación
 
-```bash
-# desde el código
-cargo install --path crates/turan
+**macOS y Linux:**
 
-# o descarga el binario de Releases
+```bash
+curl -fsSL https://raw.githubusercontent.com/sebastianduran/turan/main/install.sh | sh
 ```
 
-En Windows, turan usa Git Bash si está instalado (para tener bash completo); si no, PowerShell. Puedes cambiarlo en la configuración.
+En macOS instala un binario universal (Apple Silicon e Intel, macOS 11 o posterior) en `~/.local/bin`. También hay binarios por arquitectura en [Releases](https://github.com/sebastianduran/turan/releases).
+
+**Windows:** descarga el `.zip` de [Releases](https://github.com/sebastianduran/turan/releases).
+
+**Desde el código** (cualquier sistema):
+
+```bash
+cargo install --path crates/turan
+```
+
+Shell por defecto: en macOS y Linux, tu `$SHELL` como shell de login (zsh en macOS); en Windows, Git Bash si está instalado (para tener bash completo) y si no, PowerShell. Puedes cambiarlo en la configuración.
+
+**macOS:**
+- Option no envía Alt por defecto. Para atajos con Alt dentro de los agentes, actívalo en tu terminal: en Terminal.app, *Ajustes → Perfiles → Teclado → Usar Opción como tecla Meta*; en iTerm2, *Profiles → Keys → Left Option key: Esc+*.
+- Los atajos con ⌘ los captura la terminal anfitriona; turan usa el prefijo `Ctrl+A`.
 
 ## Uso
 
@@ -174,7 +187,7 @@ editors/
 
 ## Firma de código
 
-Los binarios de Windows de las releases van firmados con Authenticode, así que Smart App Control y SmartScreen no los bloquean.
+Los binarios de Windows de las releases van firmados con Authenticode, así que Smart App Control y SmartScreen no los bloquean. Los de macOS se firman con un certificado Developer ID y se notarizan con Apple, para que Gatekeeper no los bloquee aunque se descarguen desde el navegador.
 
 **Code signing policy:** Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 

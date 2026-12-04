@@ -36,6 +36,17 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
       - run: cargo clippy --all-targets
       - run: cargo test --all
+      - name: Prueba de humo (CLI y detección de procesos)
+        shell: bash
+        env:
+          TURAN_HOME: ${{ runner.temp }}/turan-home
+        run: |
+          cargo build -q -p turan
+          ./target/debug/turan init
+          ./target/debug/turan harnesses
+          ./target/debug/turan agents --json
+          ./target/debug/turan ws new smoke --root .
+          ./target/debug/turan ws list
 
   vscode:
     runs-on: ubuntu-latest
