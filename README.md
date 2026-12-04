@@ -32,6 +32,35 @@ Claude Code · Codex · OpenCode · Gemini CLI · Antigravity · Qwen Code · Op
 - **VS Code.** Una extensión muestra los agentes y workspaces en la barra lateral, añade el perfil de terminal "turan" y te avisa cuando un agente espera.
 - **Optimizada.** Un solo binario, LTO, sin runtime y un hilo lector por panel; la interfaz solo se redibuja cuando hay cambios.
 
+## Rendimiento
+
+turan es una TUI: se ejecuta **dentro** de otra terminal (Windows Terminal, la de VS Code, iTerm…). Por eso la comparación honesta es doble: lo que turan consume por sí mismo y lo que suma a su terminal anfitriona.
+
+Medido en Windows 11, Intel Core Ultra 9 275HX y 32 GB de RAM, todas con el mismo Git Bash. Tiempos: mediana de 5 ejecuciones.
+
+| Terminal | Arranque hasta el shell | Volcar 10 MB con colores | Memoria en reposo |
+|---|---:|---:|---:|
+| **turan 0.1.0** (dentro de Windows Terminal) | 484 ms | **4,60 s** | **11 MB** (148 MB con WT) |
+| Windows Terminal 1.25 | 382 ms | 4,16 s | 137 MB |
+| Alacritty 0.17 | 263 ms | 4,82 s | 85 MB |
+| WezTerm 20240203 | 252 ms | 5,02 s | 159 MB |
+| conhost (consola clásica) | 102 ms | 6,20 s | 17 MB |
+| Warp 2026.11 | — ¹ | — ¹ | 820 MB |
+
+**Conclusiones:**
+- **Memoria:** turan ocupa 11 MB. Incluso sumando Windows Terminal (148 MB) gasta **5,5 veces menos que Warp**, y ahí ya van incluidos el panel de agentes y la detección de procesos.
+- **Rendimiento:** turan vuelca la salida más rápido que Alacritty, WezTerm y conhost, y solo un 10 % más lento que Windows Terminal sin turan. Lee el PTY en un hilo propio y redibuja como mucho una vez por fotograma, así que un agente muy verboso no lo bloquea.
+- **Arranque:** turan suma unos 100 ms al arranque de su terminal anfitriona.
+- **Límite de Windows:** el rendimiento de todas ronda los 2 MB/s porque en Windows lo limita ConPTY. En Linux y macOS esa barrera no existe.
+
+¹ Warp no permite lanzar un comando al abrir desde la línea de comandos, así que solo se midió su memoria.
+
+Método: *arranque* es el tiempo desde que se lanza el proceso hasta que el shell ejecuta su primera orden. *Volcar 10 MB* es lo que tarda `cmd /c type` en escribir 10 MB de líneas de log con colores ANSI. *Memoria* es el working set de los procesos de la terminal con un shell en reposo, sin contar el shell. Para reproducirlo:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bench\run.ps1 -Runs 5
+```
+
 ## Instalación
 
 ```bash
