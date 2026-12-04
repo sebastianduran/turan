@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Configuración de artefacto de SignPath para turan.
+  Pégala en SignPath: proyecto "turan" → Artifact configurations → "initial".
+  El artefacto que sube el workflow de release es un zip de GitHub Actions con turan.exe dentro.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="turan.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

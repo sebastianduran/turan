@@ -18,6 +18,8 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
     runs-on: ${{ matrix.os }}
+    env:
+      SIGNPATH_ENABLED: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
     steps:
       # actions/checkout no soporta repos SHA-256: se clona a mano.
       - name: Checkout (SHA-256)
@@ -35,6 +37,40 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }} -p turan
+
+      # Firma de Authenticode con SignPath Foundation (Smart App Control bloquea los .exe sin firmar).
+      # Solo se ejecuta si existe el secreto SIGNPATH_API_TOKEN; si no, la release sale sin firmar.
+      - name: Subir binario sin firmar
+        id: unsigned
+        if: matrix.os == 'windows-latest' && env.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: turan-unsigned-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/turan.exe
+          if-no-files-found: error
+      - name: Firmar con SignPath
+        if: steps.unsigned.outcome == 'success'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'turan' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'initial' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # la política de release de SignPath Foundation requiere aprobación manual
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+      - name: Usar binario firmado
+        if: steps.unsigned.outcome == 'success'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature signed/turan.exe
+          if ($sig.Status -ne 'Valid') { throw "firma no válida: $($sig.Status) $($sig.StatusMessage)" }
+          Write-Host "firmado por: $($sig.SignerCertificate.Subject)"
+          Copy-Item signed/turan.exe target/${{ matrix.target }}/release/turan.exe -Force
+
       - name: Empaquetar
         shell: bash
         run: |

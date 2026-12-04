@@ -172,6 +172,19 @@ editors/
 - **Detección**: `sysinfo` recorre los procesos, los compara con el registro de harnesses, agrupa los subprocesos y atribuye cada agente al panel cuyo shell es su antecesor.
 - **Estado**: salida reciente del panel → *trabajando*; texto de confirmación en pantalla o hook `Notification` → *espera input*; si no, *inactivo*.
 
+## Firma de código
+
+Los binarios de Windows de las releases van firmados con Authenticode, así que Smart App Control y SmartScreen no los bloquean.
+
+**Code signing policy:** Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [miembros del repositorio](https://github.com/sebastianduran/turan/graphs/contributors)
+- **Approvers:** [@sebastianduran](https://github.com/sebastianduran)
+
+Solo se firman binarios compilados por GitHub Actions a partir de este repositorio (`.github/workflows/release.yml`), y cada firma la aprueba a mano un *approver*.
+
+**Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. turan no hace conexiones de red: todo (detección de agentes, eventos, workspaces) es local.
+
 ## Licencia
 
 MIT
