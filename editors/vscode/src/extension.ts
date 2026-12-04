@@ -286,14 +286,20 @@ class UsageProvider implements vscode.TreeDataProvider<UsageNode> {
         label: "Límites del plan",
         icon: "dashboard",
         children: s.limits.map((l) => {
-          const mins = l.resets_at ? Math.max(0, l.resets_at - Date.now() / 1000) / 60 : 0;
-          const reset = l.resets_at
-            ? ` · se reinicia en ${mins >= 1440 ? `${Math.floor(mins / 1440)} d` : `${Math.floor(mins / 60)} h ${Math.floor(mins % 60)} min`}`
-            : "";
+          const now = Date.now() / 1000;
+          // Si la ventana ya se reinició desde la última observación, el porcentaje no vale.
+          const stale = l.resets_at !== null && l.resets_at <= now;
+          const pct = stale ? 0 : l.used_percent;
+          const mins = l.resets_at ? Math.max(0, l.resets_at - now) / 60 : 0;
+          const reset = stale
+            ? ` · ya se reinició (${l.used_percent.toFixed(0)} % en la última sesión)`
+            : l.resets_at
+              ? ` · se reinicia en ${mins >= 1440 ? `${Math.floor(mins / 1440)} d` : `${Math.floor(mins / 60)} h ${Math.floor(mins % 60)} min`}`
+              : "";
           return {
             label: `${l.harness} ${windowLabel(l)}`,
-            description: `${l.used_percent.toFixed(0)} %${reset}`,
-            icon: l.used_percent >= 90 ? "error" : l.used_percent >= 70 ? "warning" : "pass",
+            description: `${pct.toFixed(0)} %${reset}`,
+            icon: pct >= 90 ? "error" : pct >= 70 ? "warning" : "pass",
           };
         }),
       });

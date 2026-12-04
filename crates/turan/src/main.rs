@@ -253,10 +253,10 @@ fn cmd_usage(days: u32, json: bool, top: usize) -> Result<()> {
     };
     writeln!(
         out,
-        "Uso de modelos · {period} · {} tokens en {} peticiones y {} sesiones",
+        "Uso de modelos · {period} · {} tokens en {} y {}",
         fmt_tokens(s.total.tokens.total()),
-        s.total.requests,
-        s.total.sessions
+        usage::plural(s.total.requests, "petición", "peticiones"),
+        usage::plural(s.total.sessions, "sesión", "sesiones")
     )?;
     if s.total.requests == 0 {
         writeln!(
@@ -339,16 +339,18 @@ fn cmd_usage(days: u32, json: bool, top: usize) -> Result<()> {
     if !s.limits.is_empty() {
         writeln!(out, "\nLímites del plan")?;
         for l in &s.limits {
-            let reset = l
-                .resets_at
-                .map(|r| format!(" · se reinicia {}", usage::fmt_until(r)))
-                .unwrap_or_default();
+            let note = l.reset_note();
+            let reset = if note.is_empty() {
+                note
+            } else {
+                format!(" · {note}")
+            };
             writeln!(
                 out,
                 "  {:<8} {:<8} {:>5.1} %{}{}",
                 l.harness,
                 l.window_label(),
-                l.used_percent,
+                l.current_percent(),
                 reset,
                 l.plan
                     .as_deref()

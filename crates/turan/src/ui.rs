@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use std::time::Duration;
-use turan_core::usage::{self, fmt_cost, fmt_tokens, Totals};
+use turan_core::usage::{fmt_cost, fmt_tokens, Totals};
 use turan_core::AgentStatus;
 
 pub const ACCENT: Color = Color::Rgb(124, 92, 255);
@@ -536,7 +536,7 @@ fn bar(value: u64, max: u64, width: usize) -> String {
         .round()
         .max(1.0) as usize;
     let mut s = "█".repeat(eighths / 8);
-    if eighths % 8 > 0 {
+    if !eighths.is_multiple_of(8) {
         s.push_str(PARTS[eighths % 8 - 1]);
     }
     s
@@ -641,9 +641,9 @@ fn draw_usage(f: &mut Frame, app: &App) {
             ),
             Span::styled(
                 format!(
-                    " · {} peticiones · {} sesiones · coste {}",
-                    s.total.requests,
-                    s.total.sessions,
+                    " · {} · {} · coste {}",
+                    turan_core::usage::plural(s.total.requests, "petición", "peticiones"),
+                    turan_core::usage::plural(s.total.sessions, "sesión", "sesiones"),
                     fmt_cost(&s.total)
                 ),
                 dim,
@@ -676,7 +676,7 @@ fn draw_usage(f: &mut Frame, app: &App) {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Límites del plan", h1));
         for l in &s.limits {
-            let pct = l.used_percent.clamp(0.0, 100.0);
+            let pct = l.current_percent();
             let color = if pct >= 90.0 {
                 WAITING
             } else if pct >= 70.0 {
@@ -686,10 +686,12 @@ fn draw_usage(f: &mut Frame, app: &App) {
             };
             let bw = 30usize;
             let filled = ((pct / 100.0) * bw as f64).round() as usize;
-            let reset = l
-                .resets_at
-                .map(|r| format!(" · se reinicia {}", usage::fmt_until(r)))
-                .unwrap_or_default();
+            let note = l.reset_note();
+            let reset = if note.is_empty() {
+                note
+            } else {
+                format!(" · {note}")
+            };
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("   {:<7} {:<8} ", l.harness, l.window_label()),

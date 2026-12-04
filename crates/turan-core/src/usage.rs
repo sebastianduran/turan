@@ -93,6 +93,37 @@ impl Limit {
             None => self.name.clone(),
         }
     }
+
+    /// La ventana ya se reinició después de la última observación: el porcentaje no vale.
+    pub fn is_stale(&self) -> bool {
+        self.resets_at.is_some_and(|r| r <= now())
+    }
+
+    /// Porcentaje vigente: 0 si la ventana se reinició desde que se observó.
+    pub fn current_percent(&self) -> f64 {
+        if self.is_stale() {
+            0.0
+        } else {
+            self.used_percent.clamp(0.0, 100.0)
+        }
+    }
+
+    /// "se reinicia en 2 h 10 min" o "ya se reinició (12 % el 30-11)".
+    pub fn reset_note(&self) -> String {
+        match self.resets_at {
+            Some(_) if self.is_stale() => {
+                let seen = DateTime::from_timestamp(self.observed_at, 0)
+                    .map(|d| d.with_timezone(&Local).format("%d-%m").to_string())
+                    .unwrap_or_default();
+                format!(
+                    "ya se reinició ({:.0} % el {seen}, sin datos más recientes)",
+                    self.used_percent
+                )
+            }
+            Some(r) => format!("se reinicia {}", fmt_until(r)),
+            None => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -960,6 +991,33 @@ impl Scanner {
         let mut by_project: BTreeMap<String, (Agg, HashSet<&str>)> = BTreeMap::new();
         let mut price_cache: HashMap<&str, Option<Price>> = HashMap::new();
 
+        // Los agentes hacen `cd` a subcarpetas y registran esa carpeta: cada petición se
+        // atribuye a la carpeta más alta de su sesión que la contenga (la raíz del proyecto).
+        let mut session_dirs: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for r in self.records() {
+            if let Some(c) = r.cwd.as_deref() {
+                let v = session_dirs
+                    .entry((r.harness, r.session.as_str()))
+                    .or_default();
+                if !v.contains(&c) {
+                    v.push(c);
+                }
+            }
+        }
+        let root_of = |r: &Record| -> Option<String> {
+            let c = r.cwd.as_deref()?;
+            let root = session_dirs
+                .get(&(r.harness, r.session.as_str()))
+                .and_then(|dirs| {
+                    dirs.iter()
+                        .copied()
+                        .filter(|d| is_within(c, d))
+                        .min_by_key(|d| d.len())
+                })
+                .unwrap_or(c);
+            Some(short_project(root).to_string())
+        };
+
         for r in self.records().filter(|r| r.ts >= since && r.ts <= until) {
             let price = *price_cache
                 .entry(r.model.as_str())
@@ -974,12 +1032,8 @@ impl Scanner {
             if let Some(d) = local_date(r.ts) {
                 by_day.entry(d).or_default().add(r, cost);
             }
-            let project = r
-                .cwd
-                .as_deref()
-                .map(short_project)
-                .unwrap_or("(sin carpeta)");
-            let e = by_project.entry(project.to_string()).or_default();
+            let project = root_of(r).unwrap_or_else(|| "(sin carpeta)".to_string());
+            let e = by_project.entry(project).or_default();
             e.0.add(r, cost);
             e.1.insert(r.harness);
         }
@@ -1129,6 +1183,20 @@ fn cost_of(p: &Price, t: &Tokens) -> f64 {
 
 fn local_date(ts: i64) -> Option<NaiveDate> {
     Local.timestamp_opt(ts, 0).single().map(|d| d.date_naive())
+}
+
+/// `1 sesión`, `3 sesiones`.
+pub fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `path` es `dir` o está dentro de él (por componentes, sin distinguir separadores).
+fn is_within(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches(['/', '\\']);
+    path.len() >= dir.len()
+        && path.is_char_boundary(dir.len())
+        && path[..dir.len()].eq_ignore_ascii_case(dir)
+        && matches!(path[dir.len()..].chars().next(), None | Some('/' | '\\'))
 }
 
 /// Últimos dos componentes de la ruta: `D:\code\api` → `code/api`.
@@ -1291,6 +1359,29 @@ mod tests {
         let r = parse_opencode_msg(&o, 0).unwrap();
         assert_eq!(r.tokens.output, 7);
         assert_eq!(r.cost, Some(0.5));
+    }
+
+    #[test]
+    fn within_and_stale_limits() {
+        assert!(is_within(r"D:\p\turan\crates\x", r"D:\p\turan"));
+        assert!(is_within("/home/a/turan", "/home/a/turan/"));
+        assert!(!is_within("/home/a/turan-core", "/home/a/turan"));
+        let mut l = Limit {
+            harness: "codex".into(),
+            name: "primary".into(),
+            used_percent: 42.0,
+            window_minutes: Some(300),
+            resets_at: Some(now() - 10),
+            plan: None,
+            observed_at: now() - 3600,
+        };
+        assert!(l.is_stale());
+        assert_eq!(l.current_percent(), 0.0);
+        assert!(l.reset_note().starts_with("ya se reinició"));
+        l.resets_at = Some(now() + 7200);
+        assert_eq!(l.current_percent(), 42.0);
+        assert!(l.reset_note().starts_with("se reinicia en"));
+        assert_eq!(plural(1, "sesión", "sesiones"), "1 sesión");
     }
 
     #[test]
