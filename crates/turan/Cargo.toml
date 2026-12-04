@@ -1,0 +1,24 @@
+[package]
+name = "turan"
+description = "Terminal ultraligera para agentes de IA: workspaces, panel de agentes y todos tus harnesses (claude, codex, opencode, gemini, qwen…)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["terminal", "tui", "ai", "agents", "pty"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "turan"
+path = "src/main.rs"
+
+[dependencies]
+turan-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true

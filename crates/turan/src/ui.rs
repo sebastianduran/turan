@@ -1,0 +1,517 @@
+//! Dibujado con ratatui: barra de pestañas, paneles, barra lateral de agentes y overlays.
+
+use crate::app::{App, Mode};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
+use ratatui::Frame;
+use std::time::Duration;
+use turan_core::AgentStatus;
+
+pub const ACCENT: Color = Color::Rgb(124, 92, 255);
+const WORKING: Color = Color::Rgb(245, 197, 66);
+const WAITING: Color = Color::Rgb(255, 107, 154);
+const OK: Color = Color::Rgb(61, 220, 151);
+const DIM: Color = Color::Rgb(110, 116, 130);
+const BAR_BG: Color = Color::Rgb(28, 28, 36);
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn status_color(s: AgentStatus) -> Color {
+    match s {
+        AgentStatus::Working => WORKING,
+        AgentStatus::Waiting => WAITING,
+        AgentStatus::Idle => OK,
+        AgentStatus::Exited => DIM,
+    }
+}
+
+fn status_icon(app: &App, s: AgentStatus) -> &'static str {
+    match s {
+        AgentStatus::Working => {
+            SPINNER[(app.started.elapsed().as_millis() / 90) as usize % SPINNER.len()]
+        }
+        AgentStatus::Waiting => "◆",
+        AgentStatus::Idle => "●",
+        AgentStatus::Exited => "○",
+    }
+}
+
+fn fmt_dur(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [top, body, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+
+    let (main, side) = if app.sidebar && body.width > app.cfg.sidebar_width + 30 {
+        let [m, s] = Layout::horizontal([
+            Constraint::Min(20),
+            Constraint::Length(app.cfg.sidebar_width),
+        ])
+        .areas(body);
+        (m, Some(s))
+    } else {
+        (body, None)
+    };
+    app.body = main;
+
+    draw_tabs(f, app, top);
+    draw_panes(f, app, main);
+    if let Some(s) = side {
+        draw_sidebar(f, app, s);
+    }
+    draw_status(f, app, bottom);
+
+    match &app.mode {
+        Mode::Picker(_) => draw_picker(f, app),
+        Mode::Input(_) => draw_input(f, app),
+        Mode::Help => draw_help(f, app),
+        _ => {}
+    }
+}
+
+fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![
+        Span::styled(
+            " turan ",
+            Style::new()
+                .bg(ACCENT)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", app.workspace.name),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if app.ws_saved { "" } else { "(sin guardar) " },
+            Style::new().fg(DIM),
+        ),
+    ];
+    for (i, t) in app.tabs.iter().enumerate() {
+        let working = app
+            .agents
+            .iter()
+            .any(|a| a.tab == Some(i) && a.status == AgentStatus::Working);
+        let waiting = app
+            .agents
+            .iter()
+            .any(|a| a.tab == Some(i) && a.status == AgentStatus::Waiting);
+        let mark = if waiting {
+            Span::styled("◆", Style::new().fg(WAITING))
+        } else if working {
+            Span::styled(
+                status_icon(app, AgentStatus::Working),
+                Style::new().fg(WORKING),
+            )
+        } else if t.attention {
+            Span::styled("●", Style::new().fg(OK))
+        } else {
+            Span::raw("")
+        };
+        let style = if i == app.active {
+            Style::new()
+                .bg(Color::Rgb(60, 50, 110))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(format!(" {}:{} ", i + 1, t.name), style));
+        spans.push(mark);
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::new().bg(BAR_BG)),
+        area,
+    );
+}
+
+fn draw_panes(f: &mut Frame, app: &mut App, area: Rect) {
+    let normal = matches!(app.mode, Mode::Normal);
+    let Some(tab) = app.tabs.get_mut(app.active) else {
+        return;
+    };
+    let n = tab.panes.len().max(1) as u32;
+    let rects = Layout::horizontal((0..n).map(|_| Constraint::Ratio(1, n)))
+        .spacing(1)
+        .split(area);
+    let focus = tab.focus;
+    for (i, (pane, rect)) in tab.panes.iter_mut().zip(rects.iter()).enumerate() {
+        let rect = *rect;
+        pane.resize(rect.height, rect.width);
+        let focused = i == focus;
+        let cursor = render_screen(pane, rect, f.buffer_mut());
+        if focused && normal {
+            if let Some(pos) = cursor {
+                f.set_cursor_position(pos);
+            }
+        }
+        if i > 0 {
+            let x = rect.x - 1;
+            let color = if focused || i == focus + 1 {
+                ACCENT
+            } else {
+                DIM
+            };
+            for y in rect.y..rect.y + rect.height {
+                if let Some(c) = f.buffer_mut().cell_mut((x, y)) {
+                    c.set_symbol("│").set_style(Style::new().fg(color));
+                }
+            }
+        }
+        if pane.scroll > 0 {
+            let tag = format!(" historial −{} ", pane.scroll);
+            let w = tag.chars().count() as u16;
+            if rect.width > w {
+                let r = Rect::new(rect.x + rect.width - w, rect.y, w, 1);
+                f.render_widget(
+                    Paragraph::new(tag).style(Style::new().bg(WORKING).fg(Color::Black)),
+                    r,
+                );
+            }
+        }
+    }
+}
+
+fn conv(c: vt100::Color) -> Color {
+    match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+/// Copia la pantalla vt100 al buffer. Devuelve la posición del cursor si es visible.
+fn render_screen(pane: &crate::pane::Pane, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    let parser = pane.parser.lock().unwrap();
+    let screen = parser.screen();
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut style = Style::new()
+                .fg(conv(cell.fgcolor()))
+                .bg(conv(cell.bgcolor()));
+            if cell.bold() {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if cell.italic() {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if cell.underline() {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if cell.inverse() {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if let Some(out) = buf.cell_mut((area.x + col, area.y + row)) {
+                let text = cell.contents();
+                out.set_symbol(if text.is_empty() { " " } else { &text })
+                    .set_style(style);
+            }
+        }
+    }
+    if screen.hide_cursor() || pane.scroll > 0 {
+        return None;
+    }
+    let (r, c) = screen.cursor_position();
+    (r < area.height && c < area.width).then(|| Position::new(area.x + c, area.y + r))
+}
+
+fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
+    let focused = matches!(app.mode, Mode::Sidebar);
+    let working = app
+        .agents
+        .iter()
+        .filter(|a| a.status == AgentStatus::Working)
+        .count();
+    let title = format!(" Agentes {} · {} activos ", app.agents.len(), working);
+    let block = Block::new()
+        .borders(Borders::LEFT)
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(if focused {
+            ACCENT
+        } else {
+            Color::Rgb(50, 50, 64)
+        }))
+        .title(Span::styled(
+            title,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let installed: Vec<&str> = app
+        .harnesses
+        .iter()
+        .zip(&app.installed)
+        .filter(|(_, ok)| **ok)
+        .map(|(h, _)| h.id.as_str())
+        .collect();
+    let footer_h = 3u16.min(inner.height);
+    let [list_area, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(footer_h)]).areas(inner);
+
+    if app.agents.is_empty() {
+        let msg = Paragraph::new(vec![
+            Line::raw(""),
+            Line::styled(" Sin agentes en ejecución.", Style::new().fg(DIM)),
+            Line::styled(" Prefijo + a para lanzar uno.", Style::new().fg(DIM)),
+        ]);
+        f.render_widget(msg, list_area);
+    } else {
+        let width = list_area.width as usize;
+        let items: Vec<ListItem> = app
+            .agents
+            .iter()
+            .map(|a| {
+                let color = status_color(a.status);
+                let label = a.status.label();
+                let name_w = width.saturating_sub(label.len() + 4);
+                let mut name = a.harness_name.clone();
+                if name.chars().count() > name_w {
+                    name = name
+                        .chars()
+                        .take(name_w.saturating_sub(1))
+                        .collect::<String>()
+                        + "…";
+                }
+                let pad = width.saturating_sub(name.chars().count() + label.len() + 3);
+                let l1 = Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", status_icon(app, a.status)),
+                        Style::new().fg(color),
+                    ),
+                    Span::styled(name, Style::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(label, Style::new().fg(color)),
+                ]);
+                let place = match (&a.tab_name, a.tab) {
+                    (Some(n), Some(t)) => format!("#{} {}", t + 1, n),
+                    _ => a
+                        .cwd
+                        .as_deref()
+                        .and_then(|c| c.rsplit(['/', '\\']).find(|s| !s.is_empty()))
+                        .map(|d| format!("externo · {d}"))
+                        .unwrap_or_else(|| "externo".into()),
+                };
+                let l2 = Line::styled(
+                    format!(
+                        "   {place} · {} · {:.0}% · {}MB",
+                        fmt_dur(a.uptime_secs),
+                        a.cpu,
+                        a.memory_mb
+                    ),
+                    Style::new().fg(DIM),
+                );
+                ListItem::new(vec![l1, l2])
+            })
+            .collect();
+        let mut state = ListState::default();
+        if focused {
+            state.select(Some(app.agent_sel));
+        }
+        let list = List::new(items).highlight_style(Style::new().bg(Color::Rgb(45, 40, 80)));
+        f.render_stateful_widget(list, list_area, &mut state);
+    }
+
+    let foot = Paragraph::new(vec![
+        Line::styled(" Instalados:", Style::new().fg(DIM)),
+        Line::styled(
+            format!(
+                " {}",
+                if installed.is_empty() {
+                    "—".into()
+                } else {
+                    installed.join(" ")
+                }
+            ),
+            Style::new().fg(OK),
+        ),
+    ])
+    .wrap(Wrap { trim: true });
+    f.render_widget(foot, footer);
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let prefix = format!("Ctrl+{}", app.cfg.prefix.to_ascii_uppercase());
+    let mode = match app.mode {
+        Mode::Prefix => Span::styled(
+            " PREFIJO ",
+            Style::new()
+                .bg(WORKING)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Mode::Sidebar => Span::styled(
+            " AGENTES ",
+            Style::new()
+                .bg(ACCENT)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        _ => Span::styled(format!(" {prefix} ? ayuda "), Style::new().fg(DIM)),
+    };
+    let msg = app
+        .status
+        .as_ref()
+        .filter(|(_, t)| t.elapsed() < Duration::from_secs(5))
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default();
+    let count = |s| app.agents.iter().filter(|a| a.status == s).count();
+    let right = format!(
+        "{} trabajando  {} esperan  {} inactivos ",
+        count(AgentStatus::Working),
+        count(AgentStatus::Waiting),
+        count(AgentStatus::Idle)
+    );
+    let [l, m, r] = Layout::horizontal([
+        Constraint::Length(mode.width() as u16),
+        Constraint::Min(1),
+        Constraint::Length(right.chars().count() as u16),
+    ])
+    .areas(area);
+    f.render_widget(
+        Paragraph::new(Line::default()).style(Style::new().bg(BAR_BG)),
+        area,
+    );
+    f.render_widget(Paragraph::new(Line::from(mode)), l);
+    f.render_widget(
+        Paragraph::new(format!(" {msg}")).style(Style::new().fg(Color::White)),
+        m,
+    );
+    f.render_widget(Paragraph::new(right).style(Style::new().fg(DIM)), r);
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 3,
+        w,
+        h,
+    )
+}
+
+fn overlay_block(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            title,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::new().bg(Color::Rgb(20, 20, 28)))
+}
+
+fn draw_picker(f: &mut Frame, app: &App) {
+    let Mode::Picker(p) = &app.mode else { return };
+    let vis = p.visible();
+    let area = centered(f.area(), 64, vis.len() as u16 + 5);
+    f.render_widget(Clear, area);
+    let block = overlay_block(&p.title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [q, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" › ", Style::new().fg(ACCENT)),
+            Span::raw(p.filter.clone()),
+            Span::styled("▏", Style::new().fg(ACCENT)),
+        ])),
+        q,
+    );
+    let items: Vec<ListItem> = vis
+        .iter()
+        .map(|&i| {
+            let it = &p.items[i];
+            let s = if it.enabled {
+                Style::new()
+            } else {
+                Style::new().fg(DIM)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {}", it.label), s.add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {}", it.detail), Style::new().fg(DIM)),
+            ]))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(p.sel));
+    let list = List::new(items).highlight_style(Style::new().bg(Color::Rgb(60, 50, 110)));
+    f.render_stateful_widget(list, list_area, &mut state);
+}
+
+fn draw_input(f: &mut Frame, app: &App) {
+    let Mode::Input(i) = &app.mode else { return };
+    let area = centered(f.area(), 60, 4);
+    f.render_widget(Clear, area);
+    let title = format!(" {} ", i.prompt);
+    let block = overlay_block(&title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(format!(" {}", i.buf)), inner);
+    let x = inner.x + 1 + i.buf.chars().count() as u16;
+    f.set_cursor_position(Position::new(
+        x.min(inner.right().saturating_sub(1)),
+        inner.y,
+    ));
+}
+
+fn draw_help(f: &mut Frame, app: &App) {
+    let p = format!("Ctrl+{}", app.cfg.prefix.to_ascii_uppercase());
+    let rows = [
+        ("c", "nueva pestaña"),
+        ("a", "lanzar agente (claude, codex, opencode…)"),
+        ("1-9 · n · p", "ir a pestaña / siguiente / anterior"),
+        ("v · o · x", "dividir · cambiar panel · cerrar panel"),
+        ("g / Tab", "enfocar panel de agentes (↑↓ Enter)"),
+        ("s", "mostrar/ocultar agentes"),
+        ("w · W · S", "cambiar · crear · guardar workspace"),
+        ("r", "renombrar pestaña"),
+        (":", "paleta de comandos"),
+        ("[", "historial (o Shift+RePág / AvPág)"),
+        ("prefijo dos veces", "envía el prefijo al programa"),
+        ("q", "salir"),
+    ];
+    let mut lines = vec![
+        Line::styled(format!(" Prefijo: {p}, luego:"), Style::new().fg(DIM)),
+        Line::raw(""),
+    ];
+    for (k, d) in rows {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {k:<18}"),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(d),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " Cualquier tecla para cerrar",
+        Style::new().fg(DIM),
+    ));
+    let area = centered(f.area(), 66, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(overlay_block(" Ayuda ")), area);
+}

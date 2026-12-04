@@ -1,0 +1,105 @@
+{
+  "name": "turan",
+  "displayName": "turan — Agentes de IA",
+  "description": "Visualiza y lanza tus agentes de IA (Claude Code, Codex, OpenCode, Gemini, Qwen…) y abre la terminal turan con workspaces.",
+  "version": "0.1.0",
+  "publisher": "turan",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/turan"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other", "AI"],
+  "keywords": ["ai", "agents", "terminal", "claude", "codex", "opencode"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "turan", "title": "turan", "icon": "media/icon.svg" }
+      ]
+    },
+    "views": {
+      "turan": [
+        { "id": "turan.agents", "name": "Agentes" },
+        { "id": "turan.workspaces", "name": "Workspaces" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "turan.agents",
+        "contents": "No hay agentes en ejecución.\n[Lanzar agente](command:turan.launchAgent)\n[Abrir terminal turan](command:turan.open)"
+      },
+      {
+        "view": "turan.workspaces",
+        "contents": "Sin workspaces todavía.\n[Crear workspace para esta carpeta](command:turan.newWorkspace)"
+      }
+    ],
+    "commands": [
+      { "command": "turan.open", "title": "turan: Abrir terminal", "icon": "$(terminal)" },
+      { "command": "turan.launchAgent", "title": "turan: Lanzar agente…", "icon": "$(add)" },
+      { "command": "turan.refresh", "title": "turan: Refrescar", "icon": "$(refresh)" },
+      { "command": "turan.newWorkspace", "title": "turan: Nuevo workspace", "icon": "$(new-folder)" },
+      { "command": "turan.openWorkspace", "title": "turan: Abrir workspace" },
+      { "command": "turan.setupHooks", "title": "turan: Configurar hooks de un harness…" },
+      { "command": "turan.agentTerminal", "title": "Abrir terminal en su carpeta", "icon": "$(terminal)" },
+      { "command": "turan.copyPid", "title": "Copiar PID" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "turan.launchAgent", "when": "view == turan.agents", "group": "navigation@1" },
+        { "command": "turan.open", "when": "view == turan.agents", "group": "navigation@2" },
+        { "command": "turan.refresh", "when": "view == turan.agents || view == turan.workspaces", "group": "navigation@3" },
+        { "command": "turan.newWorkspace", "when": "view == turan.workspaces", "group": "navigation@1" }
+      ],
+      "view/item/context": [
+        { "command": "turan.agentTerminal", "when": "view == turan.agents && viewItem == agent", "group": "inline" },
+        { "command": "turan.copyPid", "when": "view == turan.agents && viewItem == agent" }
+      ],
+      "commandPalette": [
+        { "command": "turan.agentTerminal", "when": "false" },
+        { "command": "turan.copyPid", "when": "false" }
+      ]
+    },
+    "terminal": {
+      "profiles": [
+        { "id": "turan.terminal", "title": "turan", "icon": "hubot" }
+      ]
+    },
+    "configuration": {
+      "title": "turan",
+      "properties": {
+        "turan.path": {
+          "type": "string",
+          "default": "turan",
+          "description": "Ruta al binario turan (por defecto se busca en el PATH)."
+        },
+        "turan.pollMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 500,
+          "description": "Intervalo de actualización de la lista de agentes (ms)."
+        },
+        "turan.notifyOnWaiting": {
+          "type": "boolean",
+          "default": true,
+          "description": "Avisar cuando un agente pasa a esperar tu respuesta."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "package": "npx --yes @vscode/vsce package --no-dependencies",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.6.0"
+  }
+}

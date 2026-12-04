@@ -1,0 +1,879 @@
+//! Estado de la aplicación TUI y manejo de entrada.
+
+use crate::keys;
+use crate::pane::{Pane, SpawnOpts};
+use crate::ui;
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::DefaultTerminal;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use turan_core::harness::DEFAULT_WAITING;
+use turan_core::{AgentInfo, AgentStatus, Config, Detector, Harness, PaneRef, TabSpec, Workspace};
+
+pub struct Tab {
+    pub name: String,
+    pub cwd: PathBuf,
+    pub panes: Vec<Pane>,
+    pub focus: usize,
+    /// Un agente de esta pestaña terminó o pide input mientras no la mirabas.
+    pub attention: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    NewTab,
+    LaunchHarness(usize),
+    OpenWorkspace(String),
+    PickHarness,
+    PickWorkspace,
+    NewWorkspace,
+    Split,
+    NextPane,
+    ClosePane,
+    NextTab,
+    PrevTab,
+    ToggleSidebar,
+    FocusSidebar,
+    SaveWorkspace,
+    RenameTab,
+    Help,
+    Quit,
+}
+
+pub struct PickItem {
+    pub label: String,
+    pub detail: String,
+    pub action: Action,
+    pub enabled: bool,
+}
+
+pub struct Picker {
+    pub title: String,
+    pub items: Vec<PickItem>,
+    pub filter: String,
+    pub sel: usize,
+}
+
+impl Picker {
+    pub fn visible(&self) -> Vec<usize> {
+        let f = self.filter.to_lowercase();
+        (0..self.items.len())
+            .filter(|&i| {
+                f.is_empty()
+                    || self.items[i].label.to_lowercase().contains(&f)
+                    || self.items[i].detail.to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+}
+
+pub enum InputPurpose {
+    RenameTab,
+    SaveWorkspaceAs,
+    NewWorkspace,
+}
+
+pub struct Input {
+    pub prompt: String,
+    pub buf: String,
+    pub purpose: InputPurpose,
+}
+
+pub enum Mode {
+    Normal,
+    Prefix,
+    Sidebar,
+    Picker(Picker),
+    Input(Input),
+    Help,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub harnesses: Vec<Harness>,
+    pub installed: Vec<bool>,
+    shell: (String, Vec<String>),
+    pub workspace: Workspace,
+    /// El workspace existe en disco.
+    pub ws_saved: bool,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub mode: Mode,
+    pub sidebar: bool,
+    pub agents: Vec<AgentInfo>,
+    pub agent_sel: usize,
+    pub status: Option<(String, Instant)>,
+    pub quit: bool,
+    pub started: Instant,
+    /// Área de paneles del último frame (para dimensionar paneles nuevos).
+    pub body: Rect,
+    wake_tx: SyncSender<()>,
+    wake_rx: Receiver<()>,
+    pane_refs: Arc<Mutex<Vec<PaneRef>>>,
+    agents_rx: Receiver<Vec<AgentInfo>>,
+    prev_status: HashMap<String, AgentStatus>,
+}
+
+impl App {
+    pub fn new(cfg: Config, workspace: Workspace, ws_saved: bool, size: Rect) -> Result<Self> {
+        let harnesses = cfg.harnesses();
+        let installed = harnesses.iter().map(|h| h.installed()).collect();
+        let shell = cfg.resolve_shell();
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        let pane_refs: Arc<Mutex<Vec<PaneRef>>> = Arc::new(Mutex::new(Vec::new()));
+        let (agents_tx, agents_rx) = mpsc::channel();
+
+        {
+            let refs = pane_refs.clone();
+            let hs = harnesses.clone();
+            let wake = wake_tx.clone();
+            let poll = Duration::from_millis(cfg.poll_ms.max(300));
+            std::thread::Builder::new()
+                .name("turan-detector".into())
+                .spawn(move || {
+                    let mut det = Detector::new(hs);
+                    loop {
+                        let snapshot = refs.lock().unwrap().clone();
+                        if agents_tx.send(det.scan(&snapshot)).is_err() {
+                            break;
+                        }
+                        let _ = wake.try_send(());
+                        std::thread::sleep(poll);
+                    }
+                })?;
+        }
+
+        let sidebar = cfg.sidebar;
+        let sw = if sidebar { cfg.sidebar_width } else { 0 };
+        let body = Rect::new(
+            0,
+            1,
+            size.width.saturating_sub(sw),
+            size.height.saturating_sub(2),
+        );
+        let mut app = Self {
+            cfg,
+            harnesses,
+            installed,
+            shell,
+            workspace: workspace.clone(),
+            ws_saved,
+            tabs: Vec::new(),
+            active: 0,
+            mode: Mode::Normal,
+            sidebar,
+            agents: Vec::new(),
+            agent_sel: 0,
+            status: None,
+            quit: false,
+            started: Instant::now(),
+            body,
+            wake_tx,
+            wake_rx,
+            pane_refs,
+            agents_rx,
+            prev_status: HashMap::new(),
+        };
+        app.load_tabs(&workspace)?;
+        Ok(app)
+    }
+
+    // ───────────────────────────── bucle ─────────────────────────────
+
+    pub fn run(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+        let mut dirty = true;
+        let mut last_draw = Instant::now();
+        while !self.quit {
+            if self.reap() {
+                dirty = true;
+            }
+            while let Ok(a) = self.agents_rx.try_recv() {
+                self.on_agents(a);
+                dirty = true;
+            }
+            if dirty || last_draw.elapsed() >= Duration::from_millis(200) {
+                term.draw(|f| ui::draw(f, self))?;
+                dirty = false;
+                last_draw = Instant::now();
+            }
+            if event::poll(Duration::from_millis(12))? {
+                loop {
+                    let ev = event::read()?;
+                    self.on_event(ev);
+                    if self.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+                dirty = true;
+            }
+            while self.wake_rx.try_recv().is_ok() {
+                dirty = true;
+            }
+        }
+        if self.ws_saved {
+            let _ = self.save_workspace();
+        }
+        Ok(())
+    }
+
+    pub fn flash(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), Instant::now()));
+    }
+
+    // ─────────────────────────── paneles ────────────────────────────
+
+    fn spawn_pane(
+        &self,
+        cwd: &Path,
+        command: Option<String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Pane> {
+        Pane::spawn(
+            SpawnOpts {
+                shell: &self.shell.0,
+                args: &self.shell.1,
+                cwd,
+                env: &self.workspace.env,
+                rows,
+                cols,
+                scrollback: self.cfg.scrollback,
+                command,
+            },
+            self.wake_tx.clone(),
+        )
+    }
+
+    fn new_tab(
+        &mut self,
+        name: String,
+        cwd: PathBuf,
+        command: Option<String>,
+        split: Option<String>,
+    ) -> Result<()> {
+        let (rows, cols) = (self.body.height, self.body.width);
+        let mut panes = Vec::new();
+        if let Some(second) = split {
+            let half = cols.saturating_sub(1) / 2;
+            panes.push(self.spawn_pane(&cwd, command, rows, half)?);
+            let second = (!second.trim().is_empty()).then_some(second);
+            panes.push(self.spawn_pane(&cwd, second, rows, half)?);
+        } else {
+            panes.push(self.spawn_pane(&cwd, command, rows, cols)?);
+        }
+        self.tabs.push(Tab {
+            name,
+            cwd,
+            panes,
+            focus: 0,
+            attention: false,
+        });
+        self.active = self.tabs.len() - 1;
+        self.sync_refs();
+        Ok(())
+    }
+
+    fn load_tabs(&mut self, ws: &Workspace) -> Result<()> {
+        self.tabs.clear();
+        self.active = 0;
+        for t in &ws.tabs {
+            let cwd = ws.tab_cwd(t);
+            if let Err(e) = self.new_tab(t.name.clone(), cwd, t.command.clone(), t.split.clone()) {
+                self.flash(format!("error abriendo '{}': {e}", t.name));
+            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab("shell".into(), ws.root.clone(), None, None)?;
+        }
+        self.active = 0;
+        self.sync_refs();
+        Ok(())
+    }
+
+    pub fn current_pane(&mut self) -> Option<&mut Pane> {
+        let tab = self.tabs.get_mut(self.active)?;
+        let f = tab.focus.min(tab.panes.len().saturating_sub(1));
+        tab.panes.get_mut(f)
+    }
+
+    fn sync_refs(&self) {
+        let refs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, t)| {
+                t.panes.iter().enumerate().filter_map(move |(pi, p)| {
+                    p.pid.map(|pid| PaneRef {
+                        pid,
+                        tab: ti,
+                        pane: pi,
+                        tab_name: t.name.clone(),
+                    })
+                })
+            })
+            .collect();
+        *self.pane_refs.lock().unwrap() = refs;
+    }
+
+    /// Cierra paneles cuyo shell terminó. Devuelve si cambió algo.
+    fn reap(&mut self) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            let before = tab.panes.len();
+            tab.panes.retain_mut(|p| !p.is_exited());
+            if tab.panes.len() != before {
+                changed = true;
+                tab.focus = tab.focus.min(tab.panes.len().saturating_sub(1));
+            }
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|t| !t.panes.is_empty());
+        if self.tabs.len() != before {
+            changed = true;
+        }
+        if self.tabs.is_empty() {
+            self.quit = true;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if changed {
+            self.sync_refs();
+        }
+        changed
+    }
+
+    fn activate(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+            self.tabs[i].attention = false;
+        }
+    }
+
+    // ─────────────────────────── agentes ────────────────────────────
+
+    fn on_agents(&mut self, mut agents: Vec<AgentInfo>) {
+        let ws = self.workspace.name.clone();
+        let mut alerts = Vec::new();
+        for a in &mut agents {
+            if let (Some(t), Some(p)) = (a.tab, a.pane) {
+                let Some(pane) = self.tabs.get(t).and_then(|tab| tab.panes.get(p)) else {
+                    a.tab = None;
+                    a.pane = None;
+                    continue;
+                };
+                a.workspace = Some(ws.clone());
+                let patterns = self
+                    .harnesses
+                    .iter()
+                    .find(|h| h.id == a.harness)
+                    .map(|h| h.waiting_patterns.clone())
+                    .unwrap_or_default();
+                a.status = if pane.since_output() < Duration::from_millis(1500) {
+                    AgentStatus::Working
+                } else if a.status == AgentStatus::Waiting
+                    || is_waiting(&pane.tail_text(10), &patterns)
+                {
+                    AgentStatus::Waiting
+                } else {
+                    AgentStatus::Idle
+                };
+            }
+            let prev = self.prev_status.insert(a.id.clone(), a.status);
+            if prev == Some(AgentStatus::Working) && a.status != AgentStatus::Working {
+                if let Some(t) = a.tab.filter(|&t| t != self.active) {
+                    self.tabs[t].attention = true;
+                    let what = if a.status == AgentStatus::Waiting {
+                        "pide input"
+                    } else {
+                        "terminó"
+                    };
+                    alerts.push(format!(
+                        "{} en #{} {} {what}",
+                        a.harness_name,
+                        t + 1,
+                        self.tabs[t].name
+                    ));
+                }
+            }
+        }
+        // Primero los de este workspace.
+        agents.sort_by_key(|a| (a.tab.is_none(), a.tab, a.started_at));
+        self.agents = agents;
+        self.agent_sel = self.agent_sel.min(self.agents.len().saturating_sub(1));
+        if let Some(msg) = alerts.pop() {
+            self.flash(msg);
+        }
+    }
+
+    // ─────────────────────────── entrada ────────────────────────────
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(text) => match &mut self.mode {
+                Mode::Picker(p) => p.filter.push_str(&text),
+                Mode::Input(i) => i.buf.push_str(text.trim_end_matches(['\r', '\n'])),
+                _ => {
+                    if let Some(p) = self.current_pane() {
+                        let bytes = if p.bracketed_paste() {
+                            format!("\x1b[200~{text}\x1b[201~")
+                        } else {
+                            text.replace("\r\n", "\r").replace('\n', "\r")
+                        };
+                        p.input(bytes.as_bytes());
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn is_prefix(&self, k: &KeyEvent) -> bool {
+        k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&self.cfg.prefix))
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.key_normal(k),
+            Mode::Prefix => self.key_prefix(k),
+            Mode::Sidebar => self.key_sidebar(k),
+            Mode::Picker(p) => self.key_picker(p, k),
+            Mode::Input(i) => self.key_input(i, k),
+            Mode::Help => {}
+        }
+    }
+
+    fn key_normal(&mut self, k: KeyEvent) {
+        if self.is_prefix(&k) {
+            self.mode = Mode::Prefix;
+            return;
+        }
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let page = (self.body.height / 2).max(1) as isize;
+        match k.code {
+            KeyCode::PageUp if shift => {
+                if let Some(p) = self.current_pane() {
+                    p.scroll_by(page);
+                }
+            }
+            KeyCode::PageDown if shift => {
+                if let Some(p) = self.current_pane() {
+                    p.scroll_by(-page);
+                }
+            }
+            _ => {
+                if let Some(p) = self.current_pane() {
+                    if let Some(bytes) = keys::key_to_bytes(k, p.application_cursor()) {
+                        p.input(&bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn key_prefix(&mut self, k: KeyEvent) {
+        if self.is_prefix(&k) {
+            // Prefijo dos veces: envía el Ctrl+<prefijo> literal.
+            if let (Some(b), Some(p)) = (keys::ctrl_byte(self.cfg.prefix), self.current_pane()) {
+                p.input(&[b]);
+            }
+            return;
+        }
+        let action = match k.code {
+            KeyCode::Char('c') | KeyCode::Char('t') => Action::NewTab,
+            KeyCode::Char('a') => Action::PickHarness,
+            KeyCode::Char('n') | KeyCode::Right => Action::NextTab,
+            KeyCode::Char('p') | KeyCode::Left => Action::PrevTab,
+            KeyCode::Char('x') => Action::ClosePane,
+            KeyCode::Char('v') | KeyCode::Char('|') | KeyCode::Char('%') => Action::Split,
+            KeyCode::Char('o') => Action::NextPane,
+            KeyCode::Char('s') => Action::ToggleSidebar,
+            KeyCode::Char('g') | KeyCode::Tab => Action::FocusSidebar,
+            KeyCode::Char('w') => Action::PickWorkspace,
+            KeyCode::Char('W') => Action::NewWorkspace,
+            KeyCode::Char('S') => Action::SaveWorkspace,
+            KeyCode::Char('r') | KeyCode::Char(',') => Action::RenameTab,
+            KeyCode::Char('?') | KeyCode::Char('h') => Action::Help,
+            KeyCode::Char('q') => Action::Quit,
+            KeyCode::Char(':') => {
+                self.open_palette();
+                return;
+            }
+            KeyCode::Char('[') => {
+                let page = (self.body.height / 2).max(1) as isize;
+                if let Some(p) = self.current_pane() {
+                    p.scroll_by(page);
+                }
+                return;
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                self.activate(c as usize - '1' as usize);
+                return;
+            }
+            KeyCode::Esc => return,
+            _ => {
+                self.flash("atajo desconocido · prefijo + ? para la ayuda");
+                return;
+            }
+        };
+        self.run_action(action);
+    }
+
+    fn key_sidebar(&mut self, k: KeyEvent) {
+        self.mode = Mode::Sidebar;
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => self.agent_sel = self.agent_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.agent_sel + 1 < self.agents.len() {
+                    self.agent_sel += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(a) = self.agents.get(self.agent_sel).cloned() {
+                    match (a.tab, a.pane) {
+                        (Some(t), Some(p)) if t < self.tabs.len() => {
+                            self.activate(t);
+                            self.tabs[t].focus = p.min(self.tabs[t].panes.len() - 1);
+                            self.mode = Mode::Normal;
+                        }
+                        _ => self.flash(format!(
+                            "{} (pid {}) corre fuera de turan en {}",
+                            a.harness_name,
+                            a.pid,
+                            a.cwd.unwrap_or_else(|| "?".into())
+                        )),
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => self.mode = Mode::Normal,
+            _ if self.is_prefix(&k) => self.mode = Mode::Prefix,
+            _ => {}
+        }
+    }
+
+    fn key_picker(&mut self, mut p: Picker, k: KeyEvent) {
+        let vis = p.visible();
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => {
+                if p.sel + 1 < vis.len() {
+                    p.sel += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(&i) = vis.get(p.sel) {
+                    let action = p.items[i].action.clone();
+                    self.run_action(action);
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                p.filter.pop();
+                p.sel = 0;
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                p.filter.push(c);
+                p.sel = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Picker(p);
+    }
+
+    fn key_input(&mut self, mut i: Input, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => {
+                let text = i.buf.trim().to_string();
+                if !text.is_empty() {
+                    self.apply_input(i.purpose, text);
+                }
+            }
+            KeyCode::Backspace => {
+                i.buf.pop();
+                self.mode = Mode::Input(i);
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                i.buf.push(c);
+                self.mode = Mode::Input(i);
+            }
+            _ => self.mode = Mode::Input(i),
+        }
+    }
+
+    fn apply_input(&mut self, purpose: InputPurpose, text: String) {
+        match purpose {
+            InputPurpose::RenameTab => {
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.name = text;
+                }
+                self.sync_refs();
+            }
+            InputPurpose::SaveWorkspaceAs => {
+                self.workspace.name = text;
+                match self.save_workspace() {
+                    Ok(p) => self.flash(format!("workspace guardado en {}", p.display())),
+                    Err(e) => self.flash(format!("error: {e}")),
+                }
+            }
+            InputPurpose::NewWorkspace => {
+                let root = self.current_cwd();
+                let mut ws = Workspace::new(text, root);
+                ws.tabs.push(TabSpec::shell("shell"));
+                match ws.save() {
+                    Ok(_) => self.switch_workspace(ws),
+                    Err(e) => self.flash(format!("error: {e}")),
+                }
+            }
+        }
+    }
+
+    fn current_cwd(&self) -> PathBuf {
+        self.tabs
+            .get(self.active)
+            .map(|t| t.cwd.clone())
+            .unwrap_or_else(|| self.workspace.root.clone())
+    }
+
+    // ─────────────────────────── acciones ───────────────────────────
+
+    pub fn run_action(&mut self, a: Action) {
+        if let Err(e) = self.do_action(a) {
+            self.flash(format!("error: {e}"));
+        }
+    }
+
+    fn do_action(&mut self, a: Action) -> Result<()> {
+        {
+            match a {
+                Action::NewTab => {
+                    let name = format!("shell{}", self.tabs.len() + 1);
+                    let cwd = self.current_cwd();
+                    self.new_tab(name, cwd, None, None)?;
+                }
+                Action::LaunchHarness(i) => {
+                    let h = self.harnesses[i].clone();
+                    let cwd = self.current_cwd();
+                    self.new_tab(h.id.clone(), cwd, Some(h.command.clone()), None)?;
+                    self.flash(format!("lanzando {}…", h.name));
+                }
+                Action::OpenWorkspace(name) => {
+                    let ws = Workspace::load(&name)?;
+                    self.switch_workspace(ws);
+                }
+                Action::PickHarness => self.open_harness_picker(),
+                Action::PickWorkspace => self.open_workspace_picker(),
+                Action::NewWorkspace => {
+                    self.mode = Mode::Input(Input {
+                        prompt: format!("Nuevo workspace (raíz: {})", self.current_cwd().display()),
+                        buf: String::new(),
+                        purpose: InputPurpose::NewWorkspace,
+                    })
+                }
+                Action::Split => {
+                    let cwd = self.current_cwd();
+                    let (rows, cols) = (self.body.height, self.body.width / 2);
+                    let pane = self.spawn_pane(&cwd, None, rows, cols)?;
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.panes.push(pane);
+                        t.focus = t.panes.len() - 1;
+                    }
+                    self.sync_refs();
+                }
+                Action::NextPane => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.focus = (t.focus + 1) % t.panes.len().max(1);
+                    }
+                }
+                Action::ClosePane => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        if !t.panes.is_empty() {
+                            let f = t.focus.min(t.panes.len() - 1);
+                            t.panes.remove(f);
+                            t.focus = f.saturating_sub(1);
+                        }
+                    }
+                    self.reap();
+                }
+                Action::NextTab => {
+                    let n = self.tabs.len().max(1);
+                    self.activate((self.active + 1) % n);
+                }
+                Action::PrevTab => {
+                    let n = self.tabs.len().max(1);
+                    self.activate((self.active + n - 1) % n);
+                }
+                Action::ToggleSidebar => self.sidebar = !self.sidebar,
+                Action::FocusSidebar => {
+                    self.sidebar = true;
+                    self.mode = Mode::Sidebar;
+                }
+                Action::SaveWorkspace => {
+                    if self.ws_saved {
+                        let p = self.save_workspace()?;
+                        self.flash(format!("workspace guardado en {}", p.display()));
+                    } else {
+                        self.mode = Mode::Input(Input {
+                            prompt: "Guardar workspace como".into(),
+                            buf: self.workspace.name.clone(),
+                            purpose: InputPurpose::SaveWorkspaceAs,
+                        });
+                    }
+                }
+                Action::RenameTab => {
+                    let current = self
+                        .tabs
+                        .get(self.active)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.mode = Mode::Input(Input {
+                        prompt: "Renombrar pestaña".into(),
+                        buf: current,
+                        purpose: InputPurpose::RenameTab,
+                    });
+                }
+                Action::Help => self.mode = Mode::Help,
+                Action::Quit => self.quit = true,
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_workspace(&mut self, ws: Workspace) {
+        if self.ws_saved {
+            let _ = self.save_workspace();
+        }
+        self.workspace = ws.clone();
+        self.ws_saved = true;
+        if let Err(e) = self.load_tabs(&ws) {
+            self.flash(format!("error: {e}"));
+        } else {
+            self.flash(format!("workspace '{}'", ws.name));
+        }
+    }
+
+    fn save_workspace(&mut self) -> Result<PathBuf> {
+        let root = self.workspace.root.clone();
+        self.workspace.tabs = self
+            .tabs
+            .iter()
+            .map(|t| TabSpec {
+                name: t.name.clone(),
+                cwd: if t.cwd == root {
+                    None
+                } else {
+                    Some(
+                        t.cwd
+                            .strip_prefix(&root)
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|_| t.cwd.clone()),
+                    )
+                },
+                command: t.panes.first().and_then(|p| p.command.clone()),
+                split: t
+                    .panes
+                    .get(1)
+                    .map(|p| p.command.clone().unwrap_or_default()),
+            })
+            .collect();
+        let p = self.workspace.save()?;
+        self.ws_saved = true;
+        Ok(p)
+    }
+
+    fn open_harness_picker(&mut self) {
+        let mut items: Vec<PickItem> = self
+            .harnesses
+            .iter()
+            .enumerate()
+            .map(|(i, h)| PickItem {
+                label: h.name.clone(),
+                detail: if self.installed[i] {
+                    h.command.clone()
+                } else {
+                    format!("{} · no instalado", h.command)
+                },
+                action: Action::LaunchHarness(i),
+                enabled: self.installed[i],
+            })
+            .collect();
+        items.sort_by_key(|it| !it.enabled);
+        self.mode = Mode::Picker(Picker {
+            title: " Lanzar agente ".into(),
+            items,
+            filter: String::new(),
+            sel: 0,
+        });
+    }
+
+    fn open_workspace_picker(&mut self) {
+        let mut items: Vec<PickItem> = Workspace::list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| PickItem {
+                detail: format!("{} · {} pestañas", w.root.display(), w.tabs.len()),
+                enabled: w.name != self.workspace.name,
+                action: Action::OpenWorkspace(w.name.clone()),
+                label: w.name,
+            })
+            .collect();
+        items.push(PickItem {
+            label: "+ Nuevo workspace".into(),
+            detail: "en el directorio actual".into(),
+            action: Action::NewWorkspace,
+            enabled: true,
+        });
+        self.mode = Mode::Picker(Picker {
+            title: " Workspaces ".into(),
+            items,
+            filter: String::new(),
+            sel: 0,
+        });
+    }
+
+    fn open_palette(&mut self) {
+        let entries: [(&str, &str, Action); 14] = [
+            ("Nueva pestaña", "c", Action::NewTab),
+            ("Lanzar agente…", "a", Action::PickHarness),
+            ("Cambiar de workspace…", "w", Action::PickWorkspace),
+            ("Nuevo workspace", "W", Action::NewWorkspace),
+            ("Guardar workspace", "S", Action::SaveWorkspace),
+            ("Dividir panel", "v", Action::Split),
+            ("Siguiente panel", "o", Action::NextPane),
+            ("Cerrar panel", "x", Action::ClosePane),
+            ("Siguiente pestaña", "n", Action::NextTab),
+            ("Pestaña anterior", "p", Action::PrevTab),
+            ("Renombrar pestaña", "r", Action::RenameTab),
+            ("Mostrar/ocultar agentes", "s", Action::ToggleSidebar),
+            ("Ayuda", "?", Action::Help),
+            ("Salir", "q", Action::Quit),
+        ];
+        let items = entries
+            .into_iter()
+            .map(|(l, k, a)| PickItem {
+                label: l.into(),
+                detail: format!("prefijo + {k}"),
+                action: a,
+                enabled: true,
+            })
+            .collect();
+        self.mode = Mode::Picker(Picker {
+            title: " Comandos ".into(),
+            items,
+            filter: String::new(),
+            sel: 0,
+        });
+    }
+}
+
+fn is_waiting(text: &str, extra: &[String]) -> bool {
+    let t = text.to_lowercase();
+    DEFAULT_WAITING.iter().any(|p| t.contains(p))
+        || extra.iter().any(|p| t.contains(&p.to_lowercase()))
+}
