@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/sebastianduran/turan/main/install.sh | sh
 #
 # Variables opcionales:
-#   TURAN_VERSION=v0.2.0   versión concreta (por defecto, la última)
+#   TURAN_VERSION=v0.3.0   versión concreta (por defecto, la última)
 #   TURAN_INSTALL_DIR=...  carpeta destino (por defecto ~/.local/bin)
 set -eu
 

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/turan-core", "crates/turan"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -24,7 +24,7 @@ clap = { version = "4.5", features = ["derive"] }
 ratatui = "0.29"
 portable-pty = "0.8"
 vt100 = "=0.15.2"
-turan-core = { path = "crates/turan-core", version = "0.2.0", default-features = false }
+turan-core = { path = "crates/turan-core", version = "0.3.0", default-features = false }
 
 # Binario lo más pequeño y rápido posible.
 [profile.release]
