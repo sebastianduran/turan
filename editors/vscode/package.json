@@ -25,7 +25,8 @@
     "views": {
       "turan": [
         { "id": "turan.agents", "name": "Agentes" },
-        { "id": "turan.workspaces", "name": "Workspaces" }
+        { "id": "turan.workspaces", "name": "Workspaces" },
+        { "id": "turan.usage", "name": "Uso de modelos" }
       ]
     },
     "viewsWelcome": [
@@ -46,22 +47,29 @@
       { "command": "turan.openWorkspace", "title": "turan: Abrir workspace" },
       { "command": "turan.setupHooks", "title": "turan: Configurar hooks de un harness…" },
       { "command": "turan.agentTerminal", "title": "Abrir terminal en su carpeta", "icon": "$(terminal)" },
-      { "command": "turan.copyPid", "title": "Copiar PID" }
+      { "command": "turan.copyPid", "title": "Copiar PID" },
+      { "command": "turan.resumeAgent", "title": "Continuar la conversación aquí", "icon": "$(history)" },
+      { "command": "turan.usageRefresh", "title": "turan: Recargar uso de modelos", "icon": "$(refresh)" },
+      { "command": "turan.usagePeriod", "title": "turan: Periodo del uso de modelos…", "icon": "$(calendar)" }
     ],
     "menus": {
       "view/title": [
         { "command": "turan.launchAgent", "when": "view == turan.agents", "group": "navigation@1" },
         { "command": "turan.open", "when": "view == turan.agents", "group": "navigation@2" },
         { "command": "turan.refresh", "when": "view == turan.agents || view == turan.workspaces", "group": "navigation@3" },
-        { "command": "turan.newWorkspace", "when": "view == turan.workspaces", "group": "navigation@1" }
+        { "command": "turan.newWorkspace", "when": "view == turan.workspaces", "group": "navigation@1" },
+        { "command": "turan.usagePeriod", "when": "view == turan.usage", "group": "navigation@1" },
+        { "command": "turan.usageRefresh", "when": "view == turan.usage", "group": "navigation@2" }
       ],
       "view/item/context": [
+        { "command": "turan.resumeAgent", "when": "view == turan.agents && viewItem == agent", "group": "inline" },
         { "command": "turan.agentTerminal", "when": "view == turan.agents && viewItem == agent", "group": "inline" },
         { "command": "turan.copyPid", "when": "view == turan.agents && viewItem == agent" }
       ],
       "commandPalette": [
         { "command": "turan.agentTerminal", "when": "false" },
-        { "command": "turan.copyPid", "when": "false" }
+        { "command": "turan.copyPid", "when": "false" },
+        { "command": "turan.resumeAgent", "when": "false" }
       ]
     },
     "terminal": {

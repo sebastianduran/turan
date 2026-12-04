@@ -15,3 +15,10 @@ toml.workspace = true
 directories.workspace = true
 sysinfo.workspace = true
 which.workspace = true
+chrono.workspace = true
+rusqlite = { workspace = true, optional = true }
+
+[features]
+default = ["opencode"]
+# Leer el historial de OpenCode (SQLite embebido, ~1 MB en el binario).
+opencode = ["dep:rusqlite"]

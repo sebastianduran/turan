@@ -4,7 +4,18 @@ use crate::harness::{self, Harness};
 use crate::paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// Precio de un modelo en USD por millón de tokens (para estimar costes en `turan usage`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +31,8 @@ pub struct Config {
     pub sidebar_width: u16,
     /// Intervalo de escaneo de agentes en ms.
     pub poll_ms: u64,
+    /// Precios por modelo (clave = nombre exacto o prefijo del modelo).
+    pub prices: BTreeMap<String, Price>,
     /// Harnesses extra o que sustituyen a los integrados.
     pub harnesses: Vec<Harness>,
 }
@@ -34,6 +47,7 @@ impl Default for Config {
             sidebar: true,
             sidebar_width: 38,
             poll_ms: 1500,
+            prices: BTreeMap::new(),
             harnesses: Vec::new(),
         }
     }
@@ -61,7 +75,7 @@ impl Config {
             std::fs::create_dir_all(path.parent().unwrap())?;
             let mut text = toml::to_string_pretty(&Self::default())?;
             text.push_str(
-                "\n# Ejemplo de harness propio:\n# [[harnesses]]\n# id = \"mi-agente\"\n# name = \"Mi agente\"\n# command = \"mi-agente --interactive\"\n# bins = [\"mi-agente\"]\n# packages = []\n# waiting_patterns = [\"continue?\"]\n",
+                "\n# Ejemplo de harness propio:\n# [[harnesses]]\n# id = \"mi-agente\"\n# name = \"Mi agente\"\n# command = \"mi-agente --interactive\"\n# bins = [\"mi-agente\"]\n# packages = []\n# waiting_patterns = [\"continue?\"]\n# resume = \"mi-agente --continue\"\n\n# Precios para estimar costes en `turan usage` (USD por millón de tokens):\n# [prices.\"claude-opus-4-1\"]\n# input = 15.0\n# output = 75.0\n# cache_read = 1.5\n# cache_write = 18.75\n",
             );
             std::fs::write(&path, text)?;
         }

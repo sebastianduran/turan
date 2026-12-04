@@ -1,6 +1,6 @@
 //! Dibujado con ratatui: barra de pestañas, paneles, barra lateral de agentes y overlays.
 
-use crate::app::{App, Mode};
+use crate::app::{App, Mode, USAGE_PERIODS};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -10,6 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use std::time::Duration;
+use turan_core::usage::{self, fmt_cost, fmt_tokens, Totals};
 use turan_core::AgentStatus;
 
 pub const ACCENT: Color = Color::Rgb(124, 92, 255);
@@ -80,6 +81,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Picker(_) => draw_picker(f, app),
         Mode::Input(_) => draw_input(f, app),
         Mode::Help => draw_help(f, app),
+        Mode::Usage => draw_usage(f, app),
         _ => {}
     }
 }
@@ -362,6 +364,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD),
         ),
+        Mode::Usage => Span::styled(
+            " USO ",
+            Style::new()
+                .bg(ACCENT)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
         Mode::Sidebar => Span::styled(
             " AGENTES ",
             Style::new()
@@ -484,10 +493,11 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("a", "lanzar agente (claude, codex, opencode…)"),
         ("1-9 · n · p", "ir a pestaña / siguiente / anterior"),
         ("v · o · x", "dividir · cambiar panel · cerrar panel"),
-        ("g / Tab", "enfocar panel de agentes (↑↓ Enter)"),
+        ("g / Tab", "agentes: ↑↓ y Enter salta o retoma"),
         ("s", "mostrar/ocultar agentes"),
         ("w · W · S", "cambiar · crear · guardar workspace"),
         ("r", "renombrar pestaña"),
+        ("u", "uso de modelos (tokens, costes, límites)"),
         (":", "paleta de comandos"),
         ("[", "historial (o Shift+RePág / AvPág)"),
         ("prefijo dos veces", "envía el prefijo al programa"),
@@ -514,4 +524,279 @@ fn draw_help(f: &mut Frame, app: &App) {
     let area = centered(f.area(), 66, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(overlay_block(" Ayuda ")), area);
+}
+
+/// Celdas de una barra horizontal proporcional (`█` con fracción final).
+fn bar(value: u64, max: u64, width: usize) -> String {
+    if value == 0 || max == 0 || width == 0 {
+        return String::new();
+    }
+    const PARTS: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+    let eighths = ((value as f64 / max as f64) * (width * 8) as f64)
+        .round()
+        .max(1.0) as usize;
+    let mut s = "█".repeat(eighths / 8);
+    if eighths % 8 > 0 {
+        s.push_str(PARTS[eighths % 8 - 1]);
+    }
+    s
+}
+
+fn trunc(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        format!("{s:<w$}")
+    } else {
+        s.chars().take(w.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+fn totals_line(t: &Totals) -> String {
+    format!(
+        "{:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        fmt_tokens(t.tokens.input),
+        fmt_tokens(t.tokens.output),
+        fmt_tokens(t.tokens.cache_read),
+        fmt_tokens(t.tokens.cache_write),
+        fmt_tokens(t.tokens.total()),
+        fmt_cost(t)
+    )
+}
+
+fn draw_usage(f: &mut Frame, app: &App) {
+    let area = centered(
+        f.area(),
+        f.area().width.saturating_sub(4).min(120),
+        f.area().height.saturating_sub(2),
+    );
+    f.render_widget(Clear, area);
+    let block = overlay_block(" Uso de modelos ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [head, body, foot] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let u = &app.usage;
+    let mut tabs = vec![Span::raw(" ")];
+    for (i, (name, _)) in USAGE_PERIODS.iter().enumerate() {
+        let st = if i == u.period {
+            Style::new()
+                .bg(ACCENT)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        tabs.push(Span::styled(format!(" {} {name} ", i + 1), st));
+        tabs.push(Span::raw(" "));
+    }
+    let state = match (&u.report, u.loading) {
+        (_, true) => "leyendo historiales…".to_string(),
+        (Some(r), false) => format!(
+            "actualizado hace {} s · leído en {:.1} s",
+            r.at.elapsed().as_secs(),
+            r.took.as_secs_f32()
+        ),
+        (None, false) => String::new(),
+    };
+    tabs.push(Span::styled(format!("  {state}"), Style::new().fg(DIM)));
+    f.render_widget(Paragraph::new(Line::from(tabs)), head);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " 1-3 / ←→ periodo · ↑↓ desplazar · r recargar · Esc cerrar",
+            Style::new().fg(DIM),
+        )),
+        foot,
+    );
+
+    let Some(s) = u.report.as_ref().and_then(|r| r.periods.get(u.period)) else {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                " Leyendo los historiales de Claude Code, Codex, OpenCode, Gemini y Qwen…",
+                Style::new().fg(DIM),
+            )),
+            body,
+        );
+        return;
+    };
+
+    let w = body.width as usize;
+    let h1 = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let dim = Style::new().fg(DIM);
+    let mut lines: Vec<Line> = Vec::new();
+
+    if s.total.requests == 0 {
+        lines.push(Line::styled(
+            " Sin uso registrado en este periodo.",
+            Style::new().fg(DIM),
+        ));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} tokens", fmt_tokens(s.total.tokens.total())),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " · {} peticiones · {} sesiones · coste {}",
+                    s.total.requests,
+                    s.total.sessions,
+                    fmt_cost(&s.total)
+                ),
+                dim,
+            ),
+        ]));
+        // Reparto por harness en una barra.
+        let max_h = s
+            .harnesses
+            .iter()
+            .map(|h| h.totals.tokens.total())
+            .max()
+            .unwrap_or(1);
+        for h in &s.harnesses {
+            let v = h.totals.tokens.total();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("   {:<9}", h.harness),
+                    Style::new().fg(Color::White),
+                ),
+                Span::styled(
+                    bar(v, max_h, w.saturating_sub(32).min(50)),
+                    Style::new().fg(ACCENT),
+                ),
+                Span::styled(format!(" {}", fmt_tokens(v)), dim),
+            ]));
+        }
+    }
+
+    if !s.limits.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Límites del plan", h1));
+        for l in &s.limits {
+            let pct = l.used_percent.clamp(0.0, 100.0);
+            let color = if pct >= 90.0 {
+                WAITING
+            } else if pct >= 70.0 {
+                WORKING
+            } else {
+                OK
+            };
+            let bw = 30usize;
+            let filled = ((pct / 100.0) * bw as f64).round() as usize;
+            let reset = l
+                .resets_at
+                .map(|r| format!(" · se reinicia {}", usage::fmt_until(r)))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("   {:<7} {:<8} ", l.harness, l.window_label()),
+                    Style::new().fg(Color::White),
+                ),
+                Span::styled("█".repeat(filled), Style::new().fg(color)),
+                Span::styled("░".repeat(bw - filled.min(bw)), dim),
+                Span::styled(format!(" {pct:.0} %{reset}"), dim),
+            ]));
+        }
+    }
+
+    if !s.models.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                " {:<9} {:<26} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                "Modelos",
+                "",
+                "petic.",
+                "entrada",
+                "salida",
+                "caché lee",
+                "caché esc",
+                "total",
+                "coste"
+            ),
+            h1,
+        ));
+        for m in &s.models {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<9} ", m.harness), dim),
+                Span::styled(trunc(&m.model, 26), Style::new().fg(Color::White)),
+                Span::raw(format!(
+                    " {:>6} {}",
+                    m.totals.requests,
+                    totals_line(&m.totals)
+                )),
+            ]));
+        }
+    }
+
+    if s.days.len() > 1 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Por día", h1));
+        let max_d = s
+            .days
+            .iter()
+            .map(|d| d.totals.tokens.total())
+            .max()
+            .unwrap_or(1);
+        for d in s.days.iter().rev() {
+            let v = d.totals.tokens.total();
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {} ", &d.date[5..]), dim),
+                Span::styled(
+                    format!(
+                        "{:<width$}",
+                        bar(v, max_d, w.saturating_sub(24).min(60)),
+                        width = w.saturating_sub(24).min(60)
+                    ),
+                    Style::new().fg(ACCENT),
+                ),
+                Span::styled(format!(" {:>9}", fmt_tokens(v)), dim),
+            ]));
+        }
+    }
+
+    if !s.projects.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Proyectos", h1));
+        for p in s.projects.iter().take(15) {
+            lines.push(Line::from(vec![
+                Span::raw(format!("   {} ", trunc(&p.project, 34))),
+                Span::styled(
+                    format!("{:>9}", fmt_tokens(p.totals.tokens.total())),
+                    Style::new().fg(Color::White),
+                ),
+                Span::styled(
+                    format!(
+                        "  {:>5} petic. · {}",
+                        p.totals.requests,
+                        p.harnesses.join(", ")
+                    ),
+                    dim,
+                ),
+            ]));
+        }
+    }
+
+    if s.total.unpriced_tokens > 0 && s.total.requests > 0 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            " Coste: el que registra el harness o el de [prices] en config.toml.",
+            dim,
+        ));
+    }
+    for e in &s.errors {
+        lines.push(Line::styled(
+            format!(" aviso: {e}"),
+            Style::new().fg(WORKING),
+        ));
+    }
+
+    let max_scroll = (lines.len() as u16).saturating_sub(body.height);
+    f.render_widget(
+        Paragraph::new(lines).scroll((u.scroll.min(max_scroll), 0)),
+        body,
+    );
 }

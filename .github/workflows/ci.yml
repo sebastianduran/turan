@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 env:
@@ -47,6 +47,8 @@ jobs:
           ./target/debug/turan agents --json
           ./target/debug/turan ws new smoke --root .
           ./target/debug/turan ws list
+          ./target/debug/turan usage -d 7
+          ./target/debug/turan usage --json > /dev/null
 
   vscode:
     runs-on: ubuntu-latest

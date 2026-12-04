@@ -29,7 +29,44 @@ interface HarnessInfo {
   id: string;
   name: string;
   command: string;
+  resume?: string | null;
+  fork?: string | null;
   installed: boolean;
+}
+
+interface Tokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  reasoning: number;
+}
+
+interface Totals {
+  tokens: Tokens;
+  requests: number;
+  sessions: number;
+  cost: number;
+  unpriced_tokens: number;
+}
+
+interface Limit {
+  harness: string;
+  name: string;
+  used_percent: number;
+  window_minutes: number | null;
+  resets_at: number | null;
+  plan: string | null;
+}
+
+interface Summary {
+  total: Totals;
+  harnesses: ({ harness: string } & Totals)[];
+  models: ({ harness: string; model: string } & Totals)[];
+  days: ({ date: string } & Totals)[];
+  projects: ({ project: string; harnesses: string[] } & Totals)[];
+  limits: Limit[];
+  errors: string[];
 }
 
 const cfg = () => vscode.workspace.getConfiguration("turan");
@@ -157,6 +194,170 @@ class AgentsProvider implements vscode.TreeDataProvider<Agent> {
   }
 }
 
+// ───────────────────────────── Uso ─────────────────────────────
+
+const total = (t: Tokens) => t.input + t.output + t.cache_read + t.cache_write;
+
+function fmtTokens(n: number): string {
+  if (n < 1000) return String(n);
+  const [v, u] = n < 1e6 ? [n / 1e3, "k"] : n < 1e9 ? [n / 1e6, "M"] : [n / 1e9, "B"];
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u}`;
+}
+
+function fmtCost(t: Totals): string {
+  if (t.cost <= 0) return "";
+  return `${t.unpriced_tokens > 0 ? "≥" : ""}$${t.cost.toFixed(2)}`;
+}
+
+function windowLabel(l: Limit): string {
+  if (l.window_minutes === 10080) return "semanal";
+  if (l.window_minutes === 1440) return "diario";
+  if (l.window_minutes && l.window_minutes % 60 === 0) return `${l.window_minutes / 60} h`;
+  return l.window_minutes ? `${l.window_minutes} min` : l.name;
+}
+
+type UsageNode = { label: string; description?: string; tooltip?: string; icon?: string; children?: UsageNode[] };
+
+const PERIODS: [string, number][] = [
+  ["hoy", 1],
+  ["7 días", 7],
+  ["30 días", 30],
+];
+
+class UsageProvider implements vscode.TreeDataProvider<UsageNode> {
+  private readonly emitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeTreeData = this.emitter.event;
+  private period = 1;
+  private nodes: UsageNode[] = [];
+  private timer?: NodeJS.Timeout;
+  private loading = false;
+
+  start() {
+    this.refresh();
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.refresh(), 5 * 60 * 1000);
+  }
+
+  stop() {
+    clearInterval(this.timer);
+  }
+
+  async choosePeriod() {
+    const pick = await vscode.window.showQuickPick(
+      PERIODS.map(([l], i) => ({ label: l, i })),
+      { placeHolder: "Periodo de las estadísticas" },
+    );
+    if (pick) {
+      this.period = pick.i;
+      this.refresh();
+    }
+  }
+
+  async refresh() {
+    if (this.loading) return;
+    this.loading = true;
+    const [label, days] = PERIODS[this.period];
+    try {
+      const s: Summary = JSON.parse(await run(["usage", "--json", "--days", String(days)]));
+      this.nodes = this.build(s, label);
+    } catch (e) {
+      this.nodes = [{ label: "No se pudieron leer las estadísticas", description: (e as Error).message, icon: "warning" }];
+    }
+    this.loading = false;
+    this.emitter.fire();
+  }
+
+  private build(s: Summary, label: string): UsageNode[] {
+    const t = s.total;
+    const out: UsageNode[] = [
+      {
+        label: `${fmtTokens(total(t.tokens))} tokens`,
+        description: `${label} · ${t.requests} peticiones · ${t.sessions} sesiones ${fmtCost(t)}`,
+        icon: "graph",
+        children: s.harnesses.map((h) => ({
+          label: h.harness,
+          description: `${fmtTokens(total(h.tokens))} · ${h.requests} petic. ${fmtCost(h)}`,
+          icon: "hubot",
+        })),
+      },
+    ];
+    if (s.limits.length) {
+      out.push({
+        label: "Límites del plan",
+        icon: "dashboard",
+        children: s.limits.map((l) => {
+          const mins = l.resets_at ? Math.max(0, l.resets_at - Date.now() / 1000) / 60 : 0;
+          const reset = l.resets_at
+            ? ` · se reinicia en ${mins >= 1440 ? `${Math.floor(mins / 1440)} d` : `${Math.floor(mins / 60)} h ${Math.floor(mins % 60)} min`}`
+            : "";
+          return {
+            label: `${l.harness} ${windowLabel(l)}`,
+            description: `${l.used_percent.toFixed(0)} %${reset}`,
+            icon: l.used_percent >= 90 ? "error" : l.used_percent >= 70 ? "warning" : "pass",
+          };
+        }),
+      });
+    }
+    out.push({
+      label: "Modelos",
+      icon: "symbol-class",
+      children: s.models.map((m) => ({
+        label: m.model,
+        description: `${m.harness} · ${fmtTokens(total(m.tokens))} · ${m.requests} petic. ${fmtCost(m)}`,
+        tooltip:
+          `entrada ${fmtTokens(m.tokens.input)} · salida ${fmtTokens(m.tokens.output)}` +
+          ` · caché leída ${fmtTokens(m.tokens.cache_read)} · caché escrita ${fmtTokens(m.tokens.cache_write)}`,
+        icon: "symbol-method",
+      })),
+    });
+    if (s.days.length > 1) {
+      const max = Math.max(1, ...s.days.map((d) => total(d.tokens)));
+      out.push({
+        label: "Por día",
+        icon: "calendar",
+        children: [...s.days].reverse().map((d) => {
+          const v = total(d.tokens);
+          return {
+            label: d.date,
+            description: `${"█".repeat(Math.round((v / max) * 20))} ${fmtTokens(v)}`,
+          };
+        }),
+      });
+    }
+    out.push({
+      label: "Proyectos",
+      icon: "folder",
+      children: s.projects.slice(0, 20).map((p) => ({
+        label: p.project,
+        description: `${fmtTokens(total(p.tokens))} · ${p.harnesses.join(", ")}`,
+        icon: "folder-opened",
+      })),
+    });
+    for (const e of s.errors) out.push({ label: "Aviso", description: e, icon: "warning" });
+    return out;
+  }
+
+  getTreeItem(n: UsageNode): vscode.TreeItem {
+    const item = new vscode.TreeItem(
+      n.label,
+      n.children?.length
+        ? n.icon === "graph" || n.icon === "dashboard"
+          ? vscode.TreeItemCollapsibleState.Expanded
+          : vscode.TreeItemCollapsibleState.Collapsed
+        : vscode.TreeItemCollapsibleState.None,
+    );
+    item.description = n.description;
+    item.tooltip = n.tooltip;
+    if (n.icon) item.iconPath = new vscode.ThemeIcon(n.icon);
+    return item;
+  }
+
+  getChildren(n?: UsageNode): UsageNode[] {
+    if (n) return n.children ?? [];
+    return this.loading && !this.nodes.length ? [{ label: "Leyendo historiales…", icon: "loading~spin" }] : this.nodes;
+  }
+}
+
 // ──────────────────────────── Workspaces ───────────────────────────
 
 class WorkspacesProvider implements vscode.TreeDataProvider<Workspace> {
@@ -227,6 +428,28 @@ async function launchAgent() {
   t.sendText(pick.h.command, true);
 }
 
+/** Continúa en VS Code la conversación de un agente que corre en otro sitio. */
+async function resumeAgent(a: Agent) {
+  let hs: HarnessInfo[] = [];
+  try {
+    hs = JSON.parse(await run(["harnesses", "--json"]));
+  } catch (e) {
+    vscode.window.showErrorMessage(`turan: ${(e as Error).message}`);
+    return;
+  }
+  const h = hs.find((x) => x.id === a.harness);
+  if (!h) return;
+  const options: { label: string; description: string; command: string }[] = [];
+  if (h.fork) options.push({ label: "Bifurcar la conversación", description: `${h.fork} · el original sigue abierto`, command: h.fork });
+  if (h.resume) options.push({ label: "Retomar la conversación", description: h.resume, command: h.resume });
+  options.push({ label: `Nueva sesión de ${h.name}`, description: h.command, command: h.command });
+  const pick = await vscode.window.showQuickPick(options, { placeHolder: `${h.name} · ${a.cwd ?? ""}` });
+  if (!pick) return;
+  const t = vscode.window.createTerminal({ name: h.name, cwd: a.cwd ?? folder(), iconPath: new vscode.ThemeIcon("hubot") });
+  t.show();
+  t.sendText(pick.command, true);
+}
+
 async function setupHooks() {
   const h = await vscode.window.showQuickPick(["claude", "codex", "opencode", "gemini", "qwen", "otro…"], {
     placeHolder: "Harness a conectar con turan",
@@ -266,6 +489,7 @@ async function newWorkspace(workspaces: WorkspacesProvider) {
 export function activate(ctx: vscode.ExtensionContext) {
   const agents = new AgentsProvider();
   const workspaces = new WorkspacesProvider();
+  const usage = new UsageProvider();
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   status.command = "turan.agents.focus";
@@ -282,6 +506,10 @@ export function activate(ctx: vscode.ExtensionContext) {
   ctx.subscriptions.push(
     vscode.window.registerTreeDataProvider("turan.agents", agents),
     vscode.window.registerTreeDataProvider("turan.workspaces", workspaces),
+    vscode.window.registerTreeDataProvider("turan.usage", usage),
+    vscode.commands.registerCommand("turan.usageRefresh", () => usage.refresh()),
+    vscode.commands.registerCommand("turan.usagePeriod", () => usage.choosePeriod()),
+    vscode.commands.registerCommand("turan.resumeAgent", (a: Agent) => resumeAgent(a)),
     status,
     vscode.commands.registerCommand("turan.open", () => openTuran()),
     vscode.commands.registerCommand("turan.launchAgent", launchAgent),
@@ -311,9 +539,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (e.affectsConfiguration("turan")) agents.start();
     }),
     { dispose: () => agents.stop() },
+    { dispose: () => usage.stop() },
   );
 
   agents.start();
+  usage.start();
 }
 
 export function deactivate() {}

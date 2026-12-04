@@ -22,3 +22,7 @@ clap.workspace = true
 ratatui.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
+
+[features]
+default = ["opencode"]
+opencode = ["turan-core/opencode"]

@@ -23,6 +23,12 @@ pub struct Harness {
     /// Subcadenas (en ruta o argv) que descartan el proceso: apps de escritorio, servidores internos…
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Comando que retoma la última conversación de la carpeta actual (`claude --continue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    /// Comando que bifurca la última conversación en una nueva, sin tocar la original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<String>,
 }
 
 /// Intérpretes bajo los que suelen correr los agentes; solo en ellos se miran los argumentos.
@@ -51,7 +57,15 @@ impl Harness {
             packages: packages.iter().map(|s| s.to_string()).collect(),
             waiting_patterns: Vec::new(),
             exclude: Vec::new(),
+            resume: None,
+            fork: None,
         }
+    }
+
+    fn resuming(mut self, resume: &str, fork: Option<&str>) -> Self {
+        self.resume = Some(resume.into());
+        self.fork = fork.map(Into::into);
+        self
     }
 
     fn excluding(mut self, patterns: &[&str]) -> Self {
@@ -147,7 +161,11 @@ pub fn builtin() -> Vec<Harness> {
             "/claude.app/",
             // macOS: la app guarda su copia del CLI en Application Support.
             "/library/application support/claude/",
-        ]),
+        ])
+        .resuming(
+            "claude --continue",
+            Some("claude --continue --fork-session"),
+        ),
         Harness::new(
             "codex",
             "OpenAI Codex",
@@ -162,21 +180,24 @@ pub fn builtin() -> Vec<Harness> {
             " app-server",
             " exec-server",
             " mcp-server",
-        ]),
+        ])
+        .resuming("codex resume --last", Some("codex fork --last")),
         Harness::new(
             "opencode",
             "OpenCode",
             "opencode",
             &["opencode"],
             &["opencode-ai"],
-        ),
+        )
+        .resuming("opencode --continue", None),
         Harness::new(
             "gemini",
             "Gemini CLI",
             "gemini",
             &["gemini"],
             &["@google/gemini-cli"],
-        ),
+        )
+        .resuming("gemini --resume latest", None),
         Harness::new(
             "antigravity",
             "Antigravity",
@@ -190,7 +211,8 @@ pub fn builtin() -> Vec<Harness> {
             "qwen",
             &["qwen"],
             &["@qwen-code/qwen-code"],
-        ),
+        )
+        .resuming("qwen --continue", Some("qwen --continue --fork-session")),
         Harness::new(
             "openclaw",
             "OpenClaw",

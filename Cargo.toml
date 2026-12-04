@@ -6,7 +6,7 @@ members = ["crates/turan-core", "crates/turan"]
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.89"
 repository = "https://github.com/sebastianduran/turan"
 
 [workspace.dependencies]
@@ -17,11 +17,14 @@ toml = "0.8"
 directories = "5"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 which = "7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# SQLite embebido: solo para leer el historial de OpenCode.
+rusqlite = { version = "0.43", features = ["bundled"] }
 clap = { version = "4.5", features = ["derive"] }
 ratatui = "0.29"
 portable-pty = "0.8"
 vt100 = "=0.15.2"
-turan-core = { path = "crates/turan-core", version = "0.2.0" }
+turan-core = { path = "crates/turan-core", version = "0.2.0", default-features = false }
 
 # Binario lo más pequeño y rápido posible.
 [profile.release]

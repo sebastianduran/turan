@@ -9,10 +9,11 @@ use ratatui::layout::Rect;
 use ratatui::DefaultTerminal;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use turan_core::harness::DEFAULT_WAITING;
+use turan_core::usage::{self, Scanner, Summary};
 use turan_core::{AgentInfo, AgentStatus, Config, Detector, Harness, PaneRef, TabSpec, Workspace};
 
 pub struct Tab {
@@ -41,6 +42,15 @@ pub enum Action {
     FocusSidebar,
     SaveWorkspace,
     RenameTab,
+    Usage,
+    /// Abre una pestaña para un agente externo: `command` en `cwd`, cerrando antes
+    /// el proceso `kill` (pid, inicio) si se indica.
+    OpenAgent {
+        name: String,
+        cwd: PathBuf,
+        command: Option<String>,
+        kill: Option<(u32, u64)>,
+    },
     Help,
     Quit,
 }
@@ -91,6 +101,27 @@ pub enum Mode {
     Picker(Picker),
     Input(Input),
     Help,
+    Usage,
+}
+
+/// Periodos de la vista de uso.
+pub const USAGE_PERIODS: [(&str, u32); 3] = [("Hoy", 1), ("7 días", 7), ("30 días", 30)];
+
+pub struct UsageReport {
+    /// Un resumen por periodo de `USAGE_PERIODS`.
+    pub periods: Vec<Summary>,
+    pub at: Instant,
+    pub took: Duration,
+}
+
+pub struct UsageView {
+    pub period: usize,
+    pub scroll: u16,
+    pub report: Option<UsageReport>,
+    pub loading: bool,
+    last_request: Option<Instant>,
+    tx: Option<Sender<()>>,
+    rx: Option<Receiver<UsageReport>>,
 }
 
 pub struct App {
@@ -117,6 +148,7 @@ pub struct App {
     pane_refs: Arc<Mutex<Vec<PaneRef>>>,
     agents_rx: Receiver<Vec<AgentInfo>>,
     prev_status: HashMap<String, AgentStatus>,
+    pub usage: UsageView,
 }
 
 impl App {
@@ -178,6 +210,15 @@ impl App {
             pane_refs,
             agents_rx,
             prev_status: HashMap::new(),
+            usage: UsageView {
+                period: 1,
+                scroll: 0,
+                report: None,
+                loading: false,
+                last_request: None,
+                tx: None,
+                rx: None,
+            },
         };
         app.load_tabs(&workspace)?;
         Ok(app)
@@ -194,6 +235,9 @@ impl App {
             }
             while let Ok(a) = self.agents_rx.try_recv() {
                 self.on_agents(a);
+                dirty = true;
+            }
+            if self.poll_usage() {
                 dirty = true;
             }
             if dirty || last_draw.elapsed() >= Duration::from_millis(200) {
@@ -445,6 +489,7 @@ impl App {
             Mode::Picker(p) => self.key_picker(p, k),
             Mode::Input(i) => self.key_input(i, k),
             Mode::Help => {}
+            Mode::Usage => self.key_usage(k),
         }
     }
 
@@ -498,6 +543,7 @@ impl App {
             KeyCode::Char('W') => Action::NewWorkspace,
             KeyCode::Char('S') => Action::SaveWorkspace,
             KeyCode::Char('r') | KeyCode::Char(',') => Action::RenameTab,
+            KeyCode::Char('u') => Action::Usage,
             KeyCode::Char('?') | KeyCode::Char('h') => Action::Help,
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char(':') => {
@@ -541,12 +587,7 @@ impl App {
                             self.tabs[t].focus = p.min(self.tabs[t].panes.len() - 1);
                             self.mode = Mode::Normal;
                         }
-                        _ => self.flash(format!(
-                            "{} (pid {}) corre fuera de turan en {}",
-                            a.harness_name,
-                            a.pid,
-                            a.cwd.unwrap_or_else(|| "?".into())
-                        )),
+                        _ => self.open_agent_picker(&a),
                     }
                 }
             }
@@ -738,6 +779,23 @@ impl App {
                         purpose: InputPurpose::RenameTab,
                     });
                 }
+                Action::Usage => {
+                    self.mode = Mode::Usage;
+                    self.request_usage();
+                }
+                Action::OpenAgent {
+                    name,
+                    cwd,
+                    command,
+                    kill,
+                } => {
+                    if let Some((pid, started)) = kill {
+                        if !turan_core::detect::terminate(pid, started) {
+                            anyhow::bail!("no se pudo cerrar el proceso {pid}");
+                        }
+                    }
+                    self.new_tab(name, cwd, command, None)?;
+                }
                 Action::Help => self.mode = Mode::Help,
                 Action::Quit => self.quit = true,
             }
@@ -838,7 +896,7 @@ impl App {
     }
 
     fn open_palette(&mut self) {
-        let entries: [(&str, &str, Action); 14] = [
+        let entries: [(&str, &str, Action); 15] = [
             ("Nueva pestaña", "c", Action::NewTab),
             ("Lanzar agente…", "a", Action::PickHarness),
             ("Cambiar de workspace…", "w", Action::PickWorkspace),
@@ -851,6 +909,7 @@ impl App {
             ("Pestaña anterior", "p", Action::PrevTab),
             ("Renombrar pestaña", "r", Action::RenameTab),
             ("Mostrar/ocultar agentes", "s", Action::ToggleSidebar),
+            ("Uso de modelos", "u", Action::Usage),
             ("Ayuda", "?", Action::Help),
             ("Salir", "q", Action::Quit),
         ];
@@ -869,6 +928,184 @@ impl App {
             filter: String::new(),
             sel: 0,
         });
+    }
+}
+
+impl App {
+    // ─────────────────────────── agentes externos ───────────────────────────
+
+    /// Opciones para un agente que corre fuera de turan: su terminal es de otro programa, así
+    /// que se ofrece continuar la conversación aquí.
+    fn open_agent_picker(&mut self, a: &AgentInfo) {
+        let Some(cwd) = a.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) else {
+            self.flash(format!(
+                "{} (pid {}) corre fuera de turan y no se conoce su carpeta",
+                a.harness_name, a.pid
+            ));
+            return;
+        };
+        let Some(h) = self.harnesses.iter().find(|h| h.id == a.harness).cloned() else {
+            return;
+        };
+        let place = cwd.display().to_string();
+        let mut items = Vec::new();
+        let open = |command: Option<String>, kill: Option<(u32, u64)>| Action::OpenAgent {
+            name: h.id.clone(),
+            cwd: cwd.clone(),
+            command,
+            kill,
+        };
+        if let Some(fork) = &h.fork {
+            items.push(PickItem {
+                label: "Bifurcar la conversación aquí".into(),
+                detail: format!("{fork} · el original sigue abierto"),
+                action: open(Some(fork.clone()), None),
+                enabled: true,
+            });
+        }
+        if let Some(resume) = &h.resume {
+            items.push(PickItem {
+                label: "Traer la conversación aquí".into(),
+                detail: format!("cierra pid {} y ejecuta {resume}", a.pid),
+                action: open(Some(resume.clone()), Some((a.pid, a.started_at))),
+                enabled: true,
+            });
+            if h.fork.is_none() {
+                items.push(PickItem {
+                    label: "Retomar también aquí".into(),
+                    detail: format!("{resume} · el original sigue abierto"),
+                    action: open(Some(resume.clone()), None),
+                    enabled: true,
+                });
+            }
+        }
+        items.push(PickItem {
+            label: format!("Nueva sesión de {}", h.name),
+            detail: format!("{} en su carpeta", h.command),
+            action: open(Some(h.command.clone()), None),
+            enabled: true,
+        });
+        items.push(PickItem {
+            label: "Shell en su carpeta".into(),
+            detail: place.clone(),
+            action: Action::OpenAgent {
+                name: "shell".into(),
+                cwd: cwd.clone(),
+                command: None,
+                kill: None,
+            },
+            enabled: true,
+        });
+        self.mode = Mode::Picker(Picker {
+            title: format!(" {} · pid {} · {} ", h.name, a.pid, place),
+            items,
+            filter: String::new(),
+            sel: 0,
+        });
+    }
+
+    // ─────────────────────────── uso de modelos ───────────────────────────
+
+    /// Pide un recálculo al hilo de estadísticas (lo crea la primera vez).
+    fn request_usage(&mut self) {
+        if self.usage.tx.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<()>();
+            let (res_tx, res_rx) = mpsc::channel();
+            let wake = self.wake_tx.clone();
+            let prices = self.cfg.prices.clone();
+            let spawned = std::thread::Builder::new()
+                .name("turan-usage".into())
+                .spawn(move || {
+                    let longest = USAGE_PERIODS.iter().map(|p| p.1).max().unwrap_or(30);
+                    let mut sc = Scanner::new(usage::start_of_days_ago(longest));
+                    while req_rx.recv().is_ok() {
+                        while req_rx.try_recv().is_ok() {}
+                        let t0 = Instant::now();
+                        sc.refresh();
+                        let now = usage::now();
+                        let periods = USAGE_PERIODS
+                            .iter()
+                            .map(|(_, d)| sc.summarize(usage::start_of_days_ago(*d), now, &prices))
+                            .collect();
+                        let report = UsageReport {
+                            periods,
+                            at: Instant::now(),
+                            took: t0.elapsed(),
+                        };
+                        if res_tx.send(report).is_err() {
+                            break;
+                        }
+                        let _ = wake.try_send(());
+                    }
+                });
+            if spawned.is_err() {
+                self.flash("no se pudo iniciar el lector de estadísticas");
+                return;
+            }
+            self.usage.tx = Some(req_tx);
+            self.usage.rx = Some(res_rx);
+        }
+        let sent = self.usage.tx.as_ref().is_some_and(|tx| tx.send(()).is_ok());
+        if sent {
+            self.usage.loading = true;
+            self.usage.last_request = Some(Instant::now());
+        }
+    }
+
+    /// Recoge resultados y, con la vista abierta, refresca cada 30 s. Devuelve si cambió algo.
+    fn poll_usage(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.usage.rx {
+            while let Ok(r) = rx.try_recv() {
+                self.usage.report = Some(r);
+                self.usage.loading = false;
+                changed = true;
+            }
+        }
+        if matches!(self.mode, Mode::Usage)
+            && !self.usage.loading
+            && self
+                .usage
+                .last_request
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
+        {
+            self.request_usage();
+            changed = true;
+        }
+        changed
+    }
+
+    fn key_usage(&mut self, k: KeyEvent) {
+        self.mode = Mode::Usage;
+        if self.is_prefix(&k) {
+            self.mode = Mode::Prefix;
+            return;
+        }
+        let u = &mut self.usage;
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < USAGE_PERIODS.len() {
+                    u.period = i;
+                    u.scroll = 0;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                u.period = u.period.saturating_sub(1);
+                u.scroll = 0;
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                u.period = (u.period + 1) % USAGE_PERIODS.len();
+                u.scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => u.scroll = u.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => u.scroll = u.scroll.saturating_add(1),
+            KeyCode::PageUp => u.scroll = u.scroll.saturating_sub(10),
+            KeyCode::PageDown => u.scroll = u.scroll.saturating_add(10),
+            KeyCode::Char('r') => self.request_usage(),
+            _ => {}
+        }
     }
 }
 

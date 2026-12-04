@@ -199,6 +199,46 @@ impl Detector {
     }
 }
 
+/// Cierra un agente para retomar su conversación en otro sitio. Solo actúa si el PID sigue
+/// siendo el mismo proceso (mismo `started_at`). Pide salir con SIGTERM donde existe, para que
+/// el agente guarde su sesión, y si no, lo termina. Espera hasta 3 s. Devuelve si ya no corre.
+pub fn terminate(pid: u32, started_at: u64) -> bool {
+    use sysinfo::Signal;
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let refresh = |sys: &mut System| {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+    };
+    refresh(&mut sys);
+    let Some(p) = sys.process(pid) else {
+        return true;
+    };
+    if p.start_time() != started_at {
+        // El PID ya es de otro proceso: el agente terminó.
+        return true;
+    }
+    if p.kill_with(Signal::Term) != Some(true) {
+        p.kill();
+    }
+    for i in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        refresh(&mut sys);
+        match sys.process(pid) {
+            None => return true,
+            Some(p) if p.start_time() != started_at => return true,
+            Some(p) if i == 20 => {
+                p.kill();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn latest_event<'a>(
     events: &'a [AgentEvent],
     h: &Harness,

@@ -25,11 +25,13 @@ Claude Code · Codex · OpenCode · Gemini CLI · Antigravity · Qwen Code · Op
 
 - **Shell real, compatibilidad total.** Cada panel ejecuta tu shell (bash, zsh, fish, Git Bash, PowerShell) dentro de un PTY real (ConPTY en Windows), así que funcionan *todos* los comandos de bash, los TUIs (vim, htop) y los propios agentes.
 - **Panel de agentes en vivo.** Detecta cualquier agente que esté corriendo en tu máquina, dentro o fuera de turan, y muestra su estado: *trabajando*, *espera input* o *inactivo*, junto con CPU, RAM, tiempo y pestaña.
+- **Retomar agentes de otras ventanas.** Elige un agente que corre en VS Code o en otra terminal y continúa su conversación en una pestaña de turan, bifurcándola o trayéndola entera.
+- **Uso de modelos.** Tokens, coste y límites del plan por modelo, día y proyecto, leídos de los historiales locales de Claude Code, Codex, OpenCode, Gemini CLI y Qwen Code. Sin claves ni red.
 - **Avisos.** Cuando un agente de otra pestaña termina o te pide permiso, la pestaña se marca y aparece un aviso.
 - **Workspaces.** Guarda conjuntos de pestañas (carpeta + comando + división de paneles) y ábrelos con `turan -w nombre`.
 - **Cualquier harness.** Trae 15 integrados, y añadir otro es un bloque TOML.
 - **Hooks.** `turan hook` recibe eventos de Claude Code, Codex y otros para que el estado sea exacto, no estimado.
-- **VS Code.** Una extensión muestra los agentes y workspaces en la barra lateral, añade el perfil de terminal "turan" y te avisa cuando un agente espera.
+- **VS Code.** Una extensión muestra los agentes, los workspaces y el uso de modelos en la barra lateral, continúa la conversación de cualquier agente, añade el perfil de terminal "turan" y te avisa cuando un agente espera.
 - **Optimizada.** Un solo binario, LTO, sin runtime y un hilo lector por panel; la interfaz solo se redibuja cuando hay cambios.
 
 ## Rendimiento
@@ -93,6 +95,7 @@ turan -w api               # abre el workspace "api"
 turan agents               # lista los agentes en ejecución
 turan agents --json --watch 2000   # flujo JSON (lo usa la extensión de VS Code)
 turan harnesses            # harnesses soportados y cuáles tienes instalados
+turan usage                # uso de modelos de los últimos 30 días (-d 1 = hoy, --json)
 turan ws new api --root ~/code/api
 turan ws add-tab api agente --cmd claude --split ""
 turan ws list
@@ -107,7 +110,8 @@ turan init                 # crea config.toml y muestra las rutas
 | `a` | lanzar agente (selector con filtro) |
 | `1`–`9`, `n`, `p` | ir a pestaña / siguiente / anterior |
 | `v`, `o`, `x` | dividir · cambiar de panel · cerrar panel |
-| `g` / `Tab` | enfocar el panel de agentes (↑↓, Enter salta a la pestaña del agente) |
+| `g` / `Tab` | enfocar el panel de agentes (↑↓; Enter salta a su pestaña o, si es externo, lo retoma) |
+| `u` | uso de modelos (1-3 cambia el periodo, r recarga) |
 | `s` | mostrar/ocultar agentes |
 | `w`, `W`, `S` | cambiar · crear · guardar workspace |
 | `r` | renombrar pestaña |
@@ -115,6 +119,56 @@ turan init                 # crea config.toml y muestra las rutas
 | `[` o `Shift+RePág` | historial |
 | `Ctrl+A Ctrl+A` | envía `Ctrl+A` al programa |
 | `q` | salir |
+
+## Retomar un agente que corre fuera de turan
+
+Un agente abierto en otra ventana (VS Code, otra terminal, la app de escritorio) aparece en el panel como *externo*. Su terminal pertenece a otro programa, así que turan no puede meterse en ella, pero sí continuar su conversación. Selecciónalo con `Ctrl+A g` y pulsa `Enter`:
+
+| Opción | Qué hace |
+|---|---|
+| **Bifurcar la conversación aquí** | Abre una copia de la conversación en una pestaña nueva; el original sigue intacto (`claude --continue --fork-session`, `codex fork --last`, `qwen --continue --fork-session`). |
+| **Traer la conversación aquí** | Cierra el proceso original (pidiéndole que salga para que guarde la sesión) y la retoma en turan (`claude --continue`, `codex resume --last`, `opencode --continue`, `gemini --resume latest`, `qwen --continue`). |
+| **Nueva sesión** | El mismo harness, desde cero, en la carpeta del agente. |
+| **Shell en su carpeta** | Solo una pestaña en esa carpeta. |
+
+Cada harness define estos comandos con `resume` y `fork` en `config.toml`, y puedes cambiarlos.
+
+## Uso de modelos
+
+`Ctrl+A u` abre el panel de uso, y `turan usage` lo muestra en la terminal (cifras de ejemplo):
+
+```
+Uso de modelos · últimos 30 días · 1,9 B tokens en 41 230 peticiones y 512 sesiones
+
+HARNESS    MODELO                       PETIC.   ENTRADA    SALIDA  CACHÉ LEE  CACHÉ ESC     TOTAL     COSTE
+claude     claude-opus-…                 9 812     1,1 M     3,9 M      1,2 B     40,1 M     1,3 B         —
+codex      gpt-…                        24 101     310 M     4,2 M      280 M          0     594 M         —
+…
+Límites del plan
+  codex    semanal   12,0 % · se reinicia en 3 d 6 h · plan pro
+```
+
+Lee lo que cada harness ya guarda en tu disco, sin claves ni red:
+
+| Harness | De dónde sale |
+|---|---|
+| Claude Code | `~/.claude/projects/**/*.jsonl` |
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl` (también el % usado de los límites del plan) |
+| OpenCode | `~/.local/share/opencode/opencode.db` |
+| Gemini CLI | `~/.gemini/tmp/*/chats/*.json` |
+| Qwen Code | `~/.qwen/projects/*/chats/*.jsonl` |
+
+La lectura es incremental: la primera vez recorre los historiales y después solo lee lo nuevo.
+
+**Coste.** Se muestra cuando el harness lo registra (OpenCode) o cuando defines el precio del modelo, en USD por millón de tokens. Con una suscripción (Claude Pro/Max, ChatGPT Plus/Pro) no pagas por token, así que el coste es una referencia:
+
+```toml
+[prices."claude-opus-4-1"]   # nombre exacto o prefijo del modelo
+input = 15.0
+output = 75.0
+cache_read = 1.5
+cache_write = 18.75
+```
 
 ## Conectar los harnesses
 
@@ -196,7 +250,7 @@ Los binarios de Windows de las releases van firmados con Authenticode, así que 
 
 Solo se firman binarios compilados por GitHub Actions a partir de este repositorio (`.github/workflows/release.yml`), y cada firma la aprueba a mano un *approver*.
 
-**Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. turan no hace conexiones de red: todo (detección de agentes, eventos, workspaces) es local.
+**Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. turan no hace conexiones de red: todo (detección de agentes, eventos, workspaces, estadísticas de uso) es local.
 
 ## Licencia
 

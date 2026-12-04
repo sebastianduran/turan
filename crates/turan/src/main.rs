@@ -55,6 +55,17 @@ enum Cmd {
     },
     /// Muestra cómo conectar un harness con turan vía hooks.
     Setup { harness: String },
+    /// Estadísticas de uso de modelos: tokens por modelo, día y proyecto (lee los registros locales).
+    Usage {
+        /// Días hacia atrás (1 = solo hoy).
+        #[arg(short, long, default_value_t = 30)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+        /// Filas por tabla.
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
     /// Crea el config.toml por defecto e imprime las rutas.
     Init,
 }
@@ -114,6 +125,7 @@ fn real_main() -> Result<()> {
             payload,
         }) => cmd_hook(harness, event, payload),
         Some(Cmd::Setup { harness }) => cmd_setup(&harness),
+        Some(Cmd::Usage { days, json, top }) => cmd_usage(days, json, top),
         Some(Cmd::Init) => {
             let p = Config::init()?;
             println!("config:      {}", p.display());
@@ -219,13 +231,153 @@ fn print_agents(out: &mut impl Write, agents: &[AgentInfo]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_usage(days: u32, json: bool, top: usize) -> Result<()> {
+    use turan_core::usage::{self, fmt_tokens, Scanner};
+    let cfg = Config::load()?;
+    let days = days.max(1);
+    let since = usage::start_of_days_ago(days);
+    let t0 = std::time::Instant::now();
+    let mut sc = Scanner::new(since);
+    sc.refresh();
+    let s = sc.summarize(since, usage::now(), &cfg.prices);
+    if json {
+        println!("{}", serde_json::to_string(&s)?);
+        return Ok(());
+    }
+
+    let mut out = std::io::stdout().lock();
+    let period = if days == 1 {
+        "hoy".to_string()
+    } else {
+        format!("últimos {days} días")
+    };
+    writeln!(
+        out,
+        "Uso de modelos · {period} · {} tokens en {} peticiones y {} sesiones",
+        fmt_tokens(s.total.tokens.total()),
+        s.total.requests,
+        s.total.sessions
+    )?;
+    if s.total.requests == 0 {
+        writeln!(
+            out,
+            "\nSin registros. turan lee los historiales locales de Claude Code, Codex, OpenCode, Gemini CLI y Qwen Code."
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "\n{:<10} {:<28} {:>6} {:>9} {:>9} {:>10} {:>10} {:>9} {:>9}",
+        "HARNESS",
+        "MODELO",
+        "PETIC.",
+        "ENTRADA",
+        "SALIDA",
+        "CACHÉ LEE",
+        "CACHÉ ESC",
+        "TOTAL",
+        "COSTE"
+    )?;
+    for m in s.models.iter().take(top) {
+        let t = &m.totals;
+        let mut model = m.model.clone();
+        if model.chars().count() > 28 {
+            model = model.chars().take(27).collect::<String>() + "…";
+        }
+        writeln!(
+            out,
+            "{:<10} {:<28} {:>6} {:>9} {:>9} {:>10} {:>10} {:>9} {:>9}",
+            m.harness,
+            model,
+            t.requests,
+            fmt_tokens(t.tokens.input),
+            fmt_tokens(t.tokens.output),
+            fmt_tokens(t.tokens.cache_read),
+            fmt_tokens(t.tokens.cache_write),
+            fmt_tokens(t.tokens.total()),
+            usage::fmt_cost(t)
+        )?;
+    }
+    if s.models.len() > top {
+        writeln!(out, "… y {} modelos más (--top N)", s.models.len() - top)?;
+    }
+
+    if days > 1 {
+        writeln!(out, "\nPor día")?;
+        let shown: Vec<_> = s.days.iter().rev().take(14).collect();
+        let max = shown
+            .iter()
+            .map(|d| d.totals.tokens.total())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        for d in shown.into_iter().rev() {
+            let v = d.totals.tokens.total();
+            let w = ((v as f64 / max as f64) * 40.0).round() as usize;
+            let bar = if v > 0 {
+                "█".repeat(w.max(1))
+            } else {
+                String::new()
+            };
+            writeln!(out, "  {}  {:<40} {:>9}", d.date, bar, fmt_tokens(v))?;
+        }
+    }
+
+    writeln!(out, "\nProyectos")?;
+    for p in s.projects.iter().take(top.min(8)) {
+        writeln!(
+            out,
+            "  {:<36} {:>9}  {:>5} petic.  {}",
+            p.project,
+            fmt_tokens(p.totals.tokens.total()),
+            p.totals.requests,
+            p.harnesses.join(", ")
+        )?;
+    }
+
+    if !s.limits.is_empty() {
+        writeln!(out, "\nLímites del plan")?;
+        for l in &s.limits {
+            let reset = l
+                .resets_at
+                .map(|r| format!(" · se reinicia {}", usage::fmt_until(r)))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "  {:<8} {:<8} {:>5.1} %{}{}",
+                l.harness,
+                l.window_label(),
+                l.used_percent,
+                reset,
+                l.plan
+                    .as_deref()
+                    .map(|p| format!(" · plan {p}"))
+                    .unwrap_or_default()
+            )?;
+        }
+    }
+
+    if s.total.unpriced_tokens > 0 {
+        writeln!(
+            out,
+            "\nCoste: solo el que registra el harness o el de los precios de [prices] en config.toml (`turan init` muestra dónde está)."
+        )?;
+    }
+    for e in &s.errors {
+        writeln!(out, "aviso: {e}")?;
+    }
+    writeln!(out, "\n(leído en {:.1} s)", t0.elapsed().as_secs_f32())?;
+    Ok(())
+}
+
 fn cmd_harnesses(json: bool) -> Result<()> {
     let cfg = Config::load()?;
     let hs = cfg.harnesses();
     if json {
         let v: Vec<_> = hs
             .iter()
-            .map(|h| serde_json::json!({ "id": h.id, "name": h.name, "command": h.command, "installed": h.installed() }))
+            .map(|h| serde_json::json!({ "id": h.id, "name": h.name, "command": h.command, "resume": h.resume, "fork": h.fork, "installed": h.installed() }))
             .collect();
         println!("{}", serde_json::to_string(&v)?);
         return Ok(());
