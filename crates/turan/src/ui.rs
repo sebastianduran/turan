@@ -436,7 +436,8 @@ fn overlay_block(title: &str) -> Block<'_> {
 fn draw_picker(f: &mut Frame, app: &App) {
     let Mode::Picker(p) = &app.mode else { return };
     let vis = p.visible();
-    let area = centered(f.area(), 64, vis.len() as u16 + 5);
+    let width = if p.wide { 120 } else { 64 };
+    let area = centered(f.area(), width, vis.len() as u16 + 5);
     f.render_widget(Clear, area);
     let block = overlay_block(&p.title);
     let inner = block.inner(area);
@@ -494,7 +495,8 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("1-9 · n · p", "ir a pestaña / siguiente / anterior"),
         ("v · o · x", "dividir · cambiar panel · cerrar panel"),
         ("g / Tab", "agentes: ↑↓ y Enter salta o retoma"),
-        ("s", "mostrar/ocultar agentes"),
+        ("s", "sesiones: historial de los agentes, Enter retoma"),
+        ("b", "mostrar/ocultar la barra de agentes"),
         ("w · W · S", "cambiar · crear · guardar workspace"),
         ("r", "renombrar pestaña"),
         ("u", "uso de modelos (tokens, costes, límites)"),

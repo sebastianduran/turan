@@ -49,6 +49,9 @@ jobs:
           ./target/debug/turan ws list
           ./target/debug/turan usage -d 7
           ./target/debug/turan usage --json > /dev/null
+          ./target/debug/turan sessions
+          ./target/debug/turan sessions --json > /dev/null
+          ! ./target/debug/turan resume no-existe --print
 
   vscode:
     runs-on: ubuntu-latest

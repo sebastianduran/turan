@@ -96,6 +96,8 @@ turan agents               # lista los agentes en ejecución
 turan agents --json --watch 2000   # flujo JSON (lo usa la extensión de VS Code)
 turan harnesses            # harnesses soportados y cuáles tienes instalados
 turan usage                # uso de modelos de los últimos 30 días (-d 1 = hoy, --json)
+turan sessions             # historial de conversaciones de los agentes (filtra: turan sessions api)
+turan resume 3b5d2963      # entra en una sesión, en su carpeta (--fork para bifurcarla)
 turan ws new api --root ~/code/api
 turan ws add-tab api agente --cmd claude --split ""
 turan ws list
@@ -111,8 +113,9 @@ turan init                 # crea config.toml y muestra las rutas
 | `1`–`9`, `n`, `p` | ir a pestaña / siguiente / anterior |
 | `v`, `o`, `x` | dividir · cambiar de panel · cerrar panel |
 | `g` / `Tab` | enfocar el panel de agentes (↑↓; Enter salta a su pestaña o, si es externo, lo retoma) |
+| `s` | sesiones de los agentes: escribe para filtrar, Enter para retomar o bifurcar |
 | `u` | uso de modelos (1-3 cambia el periodo, r recarga) |
-| `s` | mostrar/ocultar agentes |
+| `b` | mostrar/ocultar la barra de agentes |
 | `w`, `W`, `S` | cambiar · crear · guardar workspace |
 | `r` | renombrar pestaña |
 | `:` | paleta de comandos |
@@ -132,6 +135,30 @@ Un agente abierto en otra ventana (VS Code, otra terminal, la app de escritorio)
 | **Shell en su carpeta** | Solo una pestaña en esa carpeta. |
 
 Cada harness define estos comandos con `resume` y `fork` en `config.toml`, y puedes cambiarlos.
+
+## Sesiones: entrar en cualquier conversación
+
+`Ctrl+A s` lista las conversaciones de los agentes de los últimos 30 días, de la más reciente a la más antigua, con su título, agente, proyecto, última actividad y tokens. Escribe para filtrar (`api`, `codex`, una palabra del título) y pulsa `Enter`:
+
+| Opción | Qué hace |
+|---|---|
+| **Ir a su pestaña** | Si ya corre en turan, salta a ella. |
+| **Retomar la conversación** | La abre en una pestaña nueva, en su carpeta, con su agente (`claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`, `qwen --resume <id>`). |
+| **Bifurcar** | Copia la conversación en una nueva y deja la original intacta (Claude, Codex, Qwen). |
+| **Nueva sesión** / **Shell en su carpeta** | Empieza de cero en esa carpeta. |
+
+Lo mismo desde la línea de comandos:
+
+```
+$ turan sessions api
+ID        AGENTE   ACTIVIDAD   PROYECTO                  TOKENS  TÍTULO
+5f2c8a10  claude   hace 2 h    code\api                 18,2 M  Migrar la autenticación a OAuth
+019b7e44  codex    hace 3 d    code\api-docs             4,1 M  Corrige los ejemplos de la API
+
+$ turan resume 5f2c8a10          # basta el principio del id; --fork para bifurcar, --print para ver el comando
+```
+
+El título es el que puso el agente o el usuario (Claude, Codex, OpenCode) o, si no hay, el primer mensaje. Gemini CLI solo retoma por número de lista y guarda un hash en lugar de la carpeta, así que sus sesiones aparecen pero no se pueden retomar una a una; en su carpeta, `gemini --resume latest` abre la última. Los comandos son `resume_id` y `fork_id` en `config.toml` (`{id}` se sustituye por el id).
 
 ## Uso de modelos
 

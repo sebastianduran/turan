@@ -183,6 +183,211 @@ pub struct Summary {
     pub errors: Vec<String>,
 }
 
+/// Una conversación de un agente, para listarla y retomarla.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub harness: String,
+    /// Id con el que el harness la retoma.
+    pub id: String,
+    /// Título que le puso el harness o el usuario; si no, su primer mensaje.
+    pub title: String,
+    /// Carpeta raíz de la sesión (`None` si el harness no la registra, como Gemini).
+    pub cwd: Option<String>,
+    /// Últimos dos componentes de `cwd`.
+    pub project: String,
+    /// Primera y última petición (segundos Unix).
+    pub started: i64,
+    pub updated: i64,
+    /// Modelo con más tokens.
+    pub model: String,
+    pub tokens: Tokens,
+    pub requests: u64,
+    pub first_prompt: Option<String>,
+    pub last_prompt: Option<String>,
+}
+
+impl SessionInfo {
+    /// Todas las palabras de `query` aparecen (sin distinguir mayúsculas) en el agente,
+    /// título, proyecto, carpeta, modelo, id o mensajes.
+    pub fn matches(&self, query: &str) -> bool {
+        let hay = [
+            Some(self.harness.as_str()),
+            Some(self.title.as_str()),
+            Some(self.project.as_str()),
+            self.cwd.as_deref(),
+            Some(self.model.as_str()),
+            Some(self.id.as_str()),
+            self.first_prompt.as_deref(),
+            self.last_prompt.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|w| hay.contains(w))
+    }
+
+    /// Principio del id, suficiente para `turan resume`.
+    pub fn short_id(&self) -> &str {
+        let end = self
+            .id
+            .char_indices()
+            .nth(8)
+            .map_or(self.id.len(), |(i, _)| i);
+        &self.id[..end]
+    }
+
+    /// ¿Lo designa `key`? (`id`, principio del id o `harness:id`).
+    pub fn is(&self, key: &str) -> bool {
+        let (h, id) = match key.split_once(':') {
+            Some((h, id)) if !h.is_empty() && !id.is_empty() => (Some(h), id),
+            _ => (None, key),
+        };
+        h.is_none_or(|h| h.eq_ignore_ascii_case(&self.harness))
+            && self.id.to_lowercase().starts_with(&id.to_lowercase())
+    }
+}
+
+/// "hace 5 min", "hace 3 h", "ayer", "hace 4 d".
+pub fn fmt_ago(ts: i64) -> String {
+    let m = (now() - ts).max(0) / 60;
+    match m {
+        0 => "ahora".into(),
+        1..=59 => format!("hace {m} min"),
+        60..=1439 => format!("hace {} h", m / 60),
+        1440..=2879 => "ayer".into(),
+        _ => format!("hace {} d", m / 1440),
+    }
+}
+
+/// Título y mensajes de un archivo de sesión.
+#[derive(Debug, Clone, Default)]
+struct FileMeta {
+    session: Option<String>,
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+    first_prompt: Option<String>,
+    last_prompt: Option<String>,
+}
+
+impl FileMeta {
+    /// Añade lo leído en una pasada incremental posterior.
+    fn merge(&mut self, o: FileMeta) {
+        if self.session.is_none() {
+            self.session = o.session;
+        }
+        if self.first_prompt.is_none() {
+            self.first_prompt = o.first_prompt;
+        }
+        for (mine, new) in [
+            (&mut self.custom_title, o.custom_title),
+            (&mut self.ai_title, o.ai_title),
+            (&mut self.last_prompt, o.last_prompt),
+        ] {
+            if new.is_some() {
+                *mine = new;
+            }
+        }
+    }
+}
+
+/// Texto de un mensaje del usuario apto como título: sin etiquetas de sistema, en una línea.
+fn clean_prompt(s: &str) -> Option<String> {
+    // Codex antepone los archivos adjuntos: la petición va tras este encabezado.
+    let s = match s.split_once("## My request for Codex:") {
+        Some((_, req)) => req,
+        None if s.trim_start().starts_with("# Files mentioned by the user") => return None,
+        None => s,
+    };
+    let s = s.trim();
+    if s.is_empty()
+        || s.starts_with('<')
+        || s.starts_with("Caveat:")
+        || s.starts_with("[Request interrupted")
+        || s.starts_with("# AGENTS.md")
+    {
+        return None;
+    }
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(if one.chars().count() > 200 {
+        one.chars().take(199).chain(['…']).collect()
+    } else {
+        one
+    })
+}
+
+/// Primer texto de un contenido de mensaje: cadena, o lista de partes con `text`.
+fn content_text(c: &Value) -> Option<String> {
+    match c {
+        Value::String(s) => clean_prompt(s),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| {
+                p.get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "text" || t == "input_text")
+            })
+            .find_map(|p| p.get("text").and_then(Value::as_str).and_then(clean_prompt)),
+        _ => None,
+    }
+}
+
+/// Títulos y mensajes de una línea de Claude (`custom-title`, `ai-title`, `last-prompt`, `user`).
+fn claude_meta(line: &str, meta: &mut FileMeta) {
+    let field = |k: &str| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get(k).and_then(Value::as_str).map(str::to_string))
+    };
+    if line.starts_with("{\"type\":\"custom-title\"") {
+        meta.custom_title = field("customTitle").filter(|t| !t.trim().is_empty());
+    } else if line.starts_with("{\"type\":\"ai-title\"") {
+        meta.ai_title = field("aiTitle").filter(|t| !t.trim().is_empty());
+    } else if line.starts_with("{\"type\":\"last-prompt\"") {
+        meta.last_prompt = field("lastPrompt").as_deref().and_then(clean_prompt);
+    } else if meta.first_prompt.is_none()
+        && line.contains("\"type\":\"user\"")
+        && !line.contains("\"tool_result\"")
+        && !line.contains("\"isMeta\":true")
+        && !line.contains("\"isSidechain\":true")
+    {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v.get("type").and_then(Value::as_str) == Some("user") {
+                meta.first_prompt = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(content_text);
+            }
+        }
+    }
+}
+
+/// Primer mensaje real del usuario en una línea de Qwen.
+fn qwen_meta(line: &str, meta: &mut FileMeta) {
+    if meta.first_prompt.is_some() || !line.contains("\"type\":\"user\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if v.get("type").and_then(Value::as_str) != Some("user")
+        || v.get("provenance").and_then(Value::as_str) == Some("system")
+    {
+        return;
+    }
+    if meta.session.is_none() {
+        meta.session = s(&v, "sessionId");
+    }
+    meta.first_prompt = v
+        .get("message")
+        .and_then(|m| m.get("parts").or_else(|| m.get("content")))
+        .and_then(content_text);
+}
+
 // ───────────────────────────── rutas ─────────────────────────────
 
 fn home() -> PathBuf {
@@ -237,6 +442,32 @@ impl Kind {
     fn appendable(self) -> bool {
         matches!(self, Kind::Claude | Kind::Codex | Kind::Qwen)
     }
+
+    fn harness(self) -> &'static str {
+        match self {
+            Kind::Claude => "claude",
+            Kind::Codex => "codex",
+            Kind::Qwen => "qwen",
+            Kind::GeminiJson(h) => h,
+            Kind::OpenCodeJson => "opencode",
+        }
+    }
+}
+
+/// Nombres de conversación de Codex (`session_index.jsonl`: id → `thread_name`).
+fn codex_thread_names() -> HashMap<String, String> {
+    let base = env_dir("CODEX_HOME").unwrap_or_else(|| home().join(".codex"));
+    let mut out = HashMap::new();
+    let _ = read_lines(&base.join("session_index.jsonl"), 0, |l| {
+        if let Ok(v) = serde_json::from_str::<Value>(l) {
+            if let (Some(id), Some(name)) = (s(&v, "id"), s(&v, "thread_name")) {
+                if !name.trim().is_empty() {
+                    out.insert(id, name);
+                }
+            }
+        }
+    });
+    out
 }
 
 /// Contexto de un rollout de Codex que hay que conservar entre lecturas incrementales.
@@ -246,6 +477,7 @@ struct CodexCtx {
     cwd: Option<String>,
     session: String,
     prev_total: Option<[u64; 5]>,
+    first_prompt: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -256,6 +488,7 @@ struct FileState {
     records: Vec<Record>,
     codex: CodexCtx,
     limits: Vec<Limit>,
+    meta: FileMeta,
 }
 
 struct Job {
@@ -276,6 +509,7 @@ struct Parsed {
     records: Vec<Record>,
     codex: CodexCtx,
     limits: Vec<Limit>,
+    meta: FileMeta,
 }
 
 /// Lista recursiva de archivos con cierta extensión (profundidad limitada).
@@ -475,7 +709,10 @@ fn parse_codex_line(
     let is_meta = line.contains("\"session_meta\"");
     let is_turn = line.contains("\"turn_context\"");
     let is_count = line.contains("\"token_count\"");
-    if !(is_meta || is_turn || is_count) {
+    let is_prompt = ctx.first_prompt.is_none()
+        && line.contains("\"role\":\"user\"")
+        && line.contains("\"input_text\"");
+    if !(is_meta || is_turn || is_count || is_prompt) {
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -492,6 +729,13 @@ fn parse_codex_line(
             if let Some(m) = s(p, "model") {
                 ctx.model = Some(m);
             }
+        }
+        "response_item"
+            if is_prompt
+                && p.get("type").and_then(Value::as_str) == Some("message")
+                && p.get("role").and_then(Value::as_str) == Some("user") =>
+        {
+            ctx.first_prompt = p.get("content").and_then(content_text);
         }
         "turn_context" => {
             if let Some(m) = s(p, "model") {
@@ -631,11 +875,24 @@ fn parse_qwen_line(line: &str, path: &Path, since: i64) -> Option<Record> {
     })
 }
 
-fn parse_gemini_file(text: &str, path: &Path, harness: &'static str, since: i64) -> Vec<Record> {
+fn parse_gemini_file(
+    text: &str,
+    path: &Path,
+    harness: &'static str,
+    since: i64,
+    meta: &mut FileMeta,
+) -> Vec<Record> {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
     let session = s(&v, "sessionId").unwrap_or_else(|| session_from_path(path));
+    meta.session = Some(session.clone());
+    if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
+        let user = |m: &&Value| m.get("type").and_then(Value::as_str) == Some("user");
+        let text = |m: &Value| m.get("content").and_then(content_text);
+        meta.first_prompt = msgs.iter().filter(user).find_map(text);
+        meta.last_prompt = msgs.iter().rev().filter(user).find_map(text);
+    }
     // tmp/<proyecto>/chats/session.json → <proyecto>
     let project = path
         .parent()
@@ -714,10 +971,13 @@ fn run_job(job: Job, since: i64) -> Parsed {
     let mut limits = Vec::new();
     let mut codex = job.codex;
     let mut offset = job.len;
+    let mut meta = FileMeta::default();
     match job.kind {
         Kind::Claude => {
+            meta.session = Some(session_from_path(&job.path));
             offset = read_lines(&job.path, job.offset, |l| {
                 records.extend(parse_claude_line(l, &job.path, since));
+                claude_meta(l, &mut meta);
             })
             .unwrap_or(job.offset);
         }
@@ -732,16 +992,22 @@ fn run_job(job: Job, since: i64) -> Parsed {
                 parse_codex_line(l, &mut codex, since, &mut records, &mut limits);
             })
             .unwrap_or(job.offset);
+            meta.session = Some(codex.session.clone());
+            meta.first_prompt = codex.first_prompt.clone();
         }
         Kind::Qwen => {
             offset = read_lines(&job.path, job.offset, |l| {
                 records.extend(parse_qwen_line(l, &job.path, since));
+                qwen_meta(l, &mut meta);
             })
             .unwrap_or(job.offset);
+            if meta.session.is_none() {
+                meta.session = Some(session_from_path(&job.path));
+            }
         }
         Kind::GeminiJson(h) => {
             if let Ok(text) = std::fs::read_to_string(&job.path) {
-                records = parse_gemini_file(&text, &job.path, h, since);
+                records = parse_gemini_file(&text, &job.path, h, since, &mut meta);
             }
         }
         Kind::OpenCodeJson => {
@@ -765,6 +1031,7 @@ fn run_job(job: Job, since: i64) -> Parsed {
         records,
         codex,
         limits,
+        meta,
     }
 }
 
@@ -778,6 +1045,8 @@ pub struct Scanner {
     seen: HashMap<String, PathBuf>,
     /// Mensajes de OpenCode por id (la base de datos y los archivos antiguos).
     opencode: HashMap<String, Record>,
+    /// Sesiones de OpenCode por id: (título, carpeta).
+    opencode_sessions: HashMap<String, (Option<String>, Option<String>)>,
     #[cfg_attr(not(feature = "opencode"), allow(dead_code))]
     opencode_cursor: i64,
     errors: Vec<String>,
@@ -791,6 +1060,7 @@ impl Scanner {
             files: HashMap::new(),
             seen: HashMap::new(),
             opencode: HashMap::new(),
+            opencode_sessions: HashMap::new(),
             opencode_cursor: 0,
             errors: Vec::new(),
         }
@@ -904,6 +1174,7 @@ impl Scanner {
         st.mtime = p.mtime;
         st.offset = p.offset;
         st.codex = p.codex;
+        st.meta.merge(p.meta);
         if !p.limits.is_empty() {
             st.limits = p.limits;
         }
@@ -954,6 +1225,18 @@ impl Scanner {
                     }
                 }
             }
+            // Títulos y carpetas (si el esquema no los tiene, se listan sin título).
+            if let Ok(mut st) =
+                conn.prepare("SELECT id, title, directory FROM session WHERE time_updated >= ?1")
+            {
+                let mut rows = st.query([cursor])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    let title: Option<String> = row.get(1).ok();
+                    let dir: Option<String> = row.get(2).ok();
+                    self.opencode_sessions.insert(id, (title, dir));
+                }
+            }
             Ok(max)
         })();
         match res {
@@ -980,6 +1263,113 @@ impl Scanner {
             }
         }
         best.into_values().collect()
+    }
+
+    /// Sesiones con actividad desde `since`, de la más reciente a la más antigua.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        #[derive(Default)]
+        struct Acc<'a> {
+            started: i64,
+            updated: i64,
+            first_cwd: Option<&'a str>,
+            dirs: Vec<&'a str>,
+            models: HashMap<&'a str, u64>,
+            tokens: Tokens,
+            requests: u64,
+        }
+        let mut acc: HashMap<(&str, &str), Acc> = HashMap::new();
+        for r in self.records().filter(|r| !r.session.is_empty()) {
+            let a = acc.entry((r.harness, r.session.as_str())).or_default();
+            if a.requests == 0 || r.ts < a.started {
+                a.started = r.ts;
+                a.first_cwd = r.cwd.as_deref().or(a.first_cwd);
+            }
+            a.updated = a.updated.max(r.ts);
+            if let Some(c) = r.cwd.as_deref() {
+                if !a.dirs.contains(&c) {
+                    a.dirs.push(c);
+                }
+            }
+            *a.models.entry(r.model.as_str()).or_default() += r.tokens.total();
+            a.tokens.add(&r.tokens);
+            a.requests += 1;
+        }
+
+        let mut metas: HashMap<(&str, &str), &FileMeta> = HashMap::new();
+        for (kind, st) in self.files.values() {
+            if let Some(sid) = st.meta.session.as_deref() {
+                let e = metas.entry((kind.harness(), sid)).or_insert(&st.meta);
+                // Varios archivos para una sesión (subagentes): gana el que tiene título.
+                if e.custom_title.is_none() && e.ai_title.is_none() && e.first_prompt.is_none() {
+                    *e = &st.meta;
+                }
+            }
+        }
+        let codex_names = codex_thread_names();
+
+        let mut out: Vec<SessionInfo> = acc
+            .into_iter()
+            .map(|((harness, id), a)| {
+                let meta = metas.get(&(harness, id)).copied();
+                let oc = (harness == "opencode")
+                    .then(|| self.opencode_sessions.get(id))
+                    .flatten();
+                // Gemini guarda un hash del proyecto, no la ruta: solo valen rutas.
+                let is_path = |d: &&str| d.contains(['/', '\\']);
+                let cwd = if let Some(dir) = oc.and_then(|o| o.1.clone()) {
+                    Some(dir)
+                } else {
+                    a.first_cwd.filter(is_path).map(|first| {
+                        a.dirs
+                            .iter()
+                            .copied()
+                            .filter(|d| is_within(first, d))
+                            .min_by_key(|d| d.len())
+                            .unwrap_or(first)
+                            .to_string()
+                    })
+                };
+                let first_prompt = meta.and_then(|m| m.first_prompt.clone());
+                let last_prompt = meta.and_then(|m| m.last_prompt.clone());
+                let title = meta
+                    .and_then(|m| m.custom_title.clone().or_else(|| m.ai_title.clone()))
+                    .or_else(|| {
+                        (harness == "codex")
+                            .then(|| codex_names.get(id).cloned())
+                            .flatten()
+                    })
+                    .or_else(|| oc.and_then(|o| o.0.clone()))
+                    .or_else(|| first_prompt.clone())
+                    .or_else(|| last_prompt.clone())
+                    .unwrap_or_else(|| "(sin título)".into());
+                let model = a
+                    .models
+                    .iter()
+                    .max_by_key(|(_, n)| **n)
+                    .map(|(m, _)| m.to_string())
+                    .unwrap_or_default();
+                SessionInfo {
+                    harness: harness.to_string(),
+                    id: id.to_string(),
+                    title,
+                    project: cwd
+                        .as_deref()
+                        .map(short_project)
+                        .unwrap_or("(carpeta desconocida)")
+                        .to_string(),
+                    cwd,
+                    started: a.started,
+                    updated: a.updated,
+                    model,
+                    tokens: a.tokens,
+                    requests: a.requests,
+                    first_prompt,
+                    last_prompt,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.updated.cmp(&a.updated).then(a.id.cmp(&b.id)));
+        out
     }
 
     /// Resumen del periodo `[since, until]` (segundos Unix).
@@ -1343,13 +1733,17 @@ mod tests {
 
     #[test]
     fn gemini_and_opencode() {
-        let g = r#"{"sessionId":"g1","messages":[{"type":"user","timestamp":"2026-04-06T19:27:00Z"},{"type":"gemini","timestamp":"2026-04-06T19:27:55.425Z","tokens":{"input":8064,"output":440,"cached":64,"thoughts":665,"tool":0,"total":9169},"model":"gemini-3.1-pro-preview"}]}"#;
+        let g = r#"{"sessionId":"g1","messages":[{"type":"user","content":"hola gemini","timestamp":"2026-04-06T19:27:00Z"},{"type":"gemini","timestamp":"2026-04-06T19:27:55.425Z","tokens":{"input":8064,"output":440,"cached":64,"thoughts":665,"tool":0,"total":9169},"model":"gemini-3.1-pro-preview"}]}"#;
+        let mut gm = FileMeta::default();
         let r = parse_gemini_file(
             g,
             Path::new("/h/.gemini/tmp/proj/chats/s.json"),
             "gemini",
             0,
+            &mut gm,
         );
+        assert_eq!(gm.session.as_deref(), Some("g1"));
+        assert_eq!(gm.first_prompt.as_deref(), Some("hola gemini"));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].tokens.input, 8000);
         assert_eq!(r[0].tokens.output, 1105);
@@ -1359,6 +1753,50 @@ mod tests {
         let r = parse_opencode_msg(&o, 0).unwrap();
         assert_eq!(r.tokens.output, 7);
         assert_eq!(r.cost, Some(0.5));
+    }
+
+    #[test]
+    fn session_titles() {
+        let mut m = FileMeta::default();
+        for l in [
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>x</system-reminder>"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"  arregla   el\nlogin  "}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"segundo"}}"#,
+            r#"{"type":"ai-title","aiTitle":"Login roto","sessionId":"s"}"#,
+            r#"{"type":"last-prompt","lastPrompt":"y los tests","sessionId":"s"}"#,
+        ] {
+            claude_meta(l, &mut m);
+        }
+        assert_eq!(m.first_prompt.as_deref(), Some("arregla el login"));
+        assert_eq!(m.ai_title.as_deref(), Some("Login roto"));
+        assert_eq!(m.last_prompt.as_deref(), Some("y los tests"));
+        let mut later = FileMeta::default();
+        claude_meta(
+            r#"{"type":"custom-title","customTitle":"Mi título","sessionId":"s"}"#,
+            &mut later,
+        );
+        m.merge(later);
+        assert_eq!(m.custom_title.as_deref(), Some("Mi título"));
+        assert_eq!(m.first_prompt.as_deref(), Some("arregla el login"));
+
+        let mut ctx = CodexCtx::default();
+        let (mut out, mut lim) = (Vec::new(), Vec::new());
+        for l in [
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"sube la versión"}]}}"#,
+        ] {
+            parse_codex_line(l, &mut ctx, 0, &mut out, &mut lim);
+        }
+        assert_eq!(ctx.first_prompt.as_deref(), Some("sube la versión"));
+
+        let mut q = FileMeta::default();
+        qwen_meta(
+            r#"{"sessionId":"q1","type":"user","provenance":"real_user","message":{"role":"user","parts":[{"text":"crea un script"}]}}"#,
+            &mut q,
+        );
+        assert_eq!(q.session.as_deref(), Some("q1"));
+        assert_eq!(q.first_prompt.as_deref(), Some("crea un script"));
     }
 
     #[test]

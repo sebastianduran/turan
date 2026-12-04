@@ -29,6 +29,12 @@ pub struct Harness {
     /// Comando que bifurca la última conversación en una nueva, sin tocar la original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<String>,
+    /// Retoma una sesión concreta; `{id}` se sustituye por su id (`claude --resume {id}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    /// Bifurca una sesión concreta en una nueva (`claude --resume {id} --fork-session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_id: Option<String>,
 }
 
 /// Intérpretes bajo los que suelen correr los agentes; solo en ellos se miran los argumentos.
@@ -59,7 +65,21 @@ impl Harness {
             exclude: Vec::new(),
             resume: None,
             fork: None,
+            resume_id: None,
+            fork_id: None,
         }
+    }
+
+    fn by_id(mut self, resume: &str, fork: Option<&str>) -> Self {
+        self.resume_id = Some(resume.into());
+        self.fork_id = fork.map(Into::into);
+        self
+    }
+
+    /// Comando que retoma (o bifurca, con `fork`) la sesión `id`, si el harness lo permite.
+    pub fn session_command(&self, id: &str, fork: bool) -> Option<String> {
+        let t = if fork { &self.fork_id } else { &self.resume_id };
+        t.as_ref().map(|t| t.replace("{id}", id))
     }
 
     fn resuming(mut self, resume: &str, fork: Option<&str>) -> Self {
@@ -132,6 +152,16 @@ impl Harness {
     }
 }
 
+/// Prepara una línea de comandos simple (palabras separadas por espacios, sin comillas) para
+/// ejecutarla directamente, buscando el programa en el PATH (en Windows también `.cmd`).
+pub fn command_from_line(line: &str) -> Option<std::process::Command> {
+    let mut words = line.split_whitespace();
+    let program = which::which(words.next()?).ok()?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(words);
+    Some(cmd)
+}
+
 /// Patrones genéricos de "esperando input" para cualquier agente.
 pub const DEFAULT_WAITING: &[&str] = &[
     "do you want to",
@@ -165,6 +195,10 @@ pub fn builtin() -> Vec<Harness> {
         .resuming(
             "claude --continue",
             Some("claude --continue --fork-session"),
+        )
+        .by_id(
+            "claude --resume {id}",
+            Some("claude --resume {id} --fork-session"),
         ),
         Harness::new(
             "codex",
@@ -181,7 +215,8 @@ pub fn builtin() -> Vec<Harness> {
             " exec-server",
             " mcp-server",
         ])
-        .resuming("codex resume --last", Some("codex fork --last")),
+        .resuming("codex resume --last", Some("codex fork --last"))
+        .by_id("codex resume {id}", Some("codex fork {id}")),
         Harness::new(
             "opencode",
             "OpenCode",
@@ -189,7 +224,8 @@ pub fn builtin() -> Vec<Harness> {
             &["opencode"],
             &["opencode-ai"],
         )
-        .resuming("opencode --continue", None),
+        .resuming("opencode --continue", None)
+        .by_id("opencode --session {id}", None),
         Harness::new(
             "gemini",
             "Gemini CLI",
@@ -212,7 +248,11 @@ pub fn builtin() -> Vec<Harness> {
             &["qwen"],
             &["@qwen-code/qwen-code"],
         )
-        .resuming("qwen --continue", Some("qwen --continue --fork-session")),
+        .resuming("qwen --continue", Some("qwen --continue --fork-session"))
+        .by_id(
+            "qwen --resume {id}",
+            Some("qwen --resume {id} --fork-session"),
+        ),
         Harness::new(
             "openclaw",
             "OpenClaw",

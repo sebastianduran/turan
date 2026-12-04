@@ -25,6 +25,7 @@
     "views": {
       "turan": [
         { "id": "turan.agents", "name": "Agentes" },
+        { "id": "turan.sessions", "name": "Sesiones" },
         { "id": "turan.workspaces", "name": "Workspaces" },
         { "id": "turan.usage", "name": "Uso de modelos" }
       ]
@@ -33,6 +34,10 @@
       {
         "view": "turan.agents",
         "contents": "No hay agentes en ejecución.\n[Lanzar agente](command:turan.launchAgent)\n[Abrir terminal turan](command:turan.open)"
+      },
+      {
+        "view": "turan.sessions",
+        "contents": "Sin sesiones de agentes en los últimos 30 días, o aún se están leyendo.\n[Recargar](command:turan.sessionsRefresh)"
       },
       {
         "view": "turan.workspaces",
@@ -50,7 +55,10 @@
       { "command": "turan.copyPid", "title": "Copiar PID" },
       { "command": "turan.resumeAgent", "title": "Continuar la conversación aquí", "icon": "$(history)" },
       { "command": "turan.usageRefresh", "title": "turan: Recargar uso de modelos", "icon": "$(refresh)" },
-      { "command": "turan.usagePeriod", "title": "turan: Periodo del uso de modelos…", "icon": "$(calendar)" }
+      { "command": "turan.usagePeriod", "title": "turan: Periodo del uso de modelos…", "icon": "$(calendar)" },
+      { "command": "turan.sessionsRefresh", "title": "turan: Recargar sesiones", "icon": "$(refresh)" },
+      { "command": "turan.sessionsFilter", "title": "turan: Filtrar sesiones…", "icon": "$(filter)" },
+      { "command": "turan.openSession", "title": "Retomar o bifurcar la sesión", "icon": "$(debug-continue)" }
     ],
     "menus": {
       "view/title": [
@@ -59,17 +67,21 @@
         { "command": "turan.refresh", "when": "view == turan.agents || view == turan.workspaces", "group": "navigation@3" },
         { "command": "turan.newWorkspace", "when": "view == turan.workspaces", "group": "navigation@1" },
         { "command": "turan.usagePeriod", "when": "view == turan.usage", "group": "navigation@1" },
-        { "command": "turan.usageRefresh", "when": "view == turan.usage", "group": "navigation@2" }
+        { "command": "turan.usageRefresh", "when": "view == turan.usage", "group": "navigation@2" },
+        { "command": "turan.sessionsFilter", "when": "view == turan.sessions", "group": "navigation@1" },
+        { "command": "turan.sessionsRefresh", "when": "view == turan.sessions", "group": "navigation@2" }
       ],
       "view/item/context": [
         { "command": "turan.resumeAgent", "when": "view == turan.agents && viewItem == agent", "group": "inline" },
         { "command": "turan.agentTerminal", "when": "view == turan.agents && viewItem == agent", "group": "inline" },
-        { "command": "turan.copyPid", "when": "view == turan.agents && viewItem == agent" }
+        { "command": "turan.copyPid", "when": "view == turan.agents && viewItem == agent" },
+        { "command": "turan.openSession", "when": "view == turan.sessions && viewItem == session", "group": "inline" }
       ],
       "commandPalette": [
         { "command": "turan.agentTerminal", "when": "false" },
         { "command": "turan.copyPid", "when": "false" },
-        { "command": "turan.resumeAgent", "when": "false" }
+        { "command": "turan.resumeAgent", "when": "false" },
+        { "command": "turan.openSession", "when": "false" }
       ]
     },
     "terminal": {

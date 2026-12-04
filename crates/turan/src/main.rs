@@ -66,6 +66,34 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         top: usize,
     },
+    /// Sesiones de los agentes (Claude, Codex, OpenCode, Gemini, Qwen), de la más reciente a la más antigua.
+    #[command(alias = "ls-sessions")]
+    Sessions {
+        /// Filtra por texto: título, proyecto, modelo, agente o id.
+        query: Vec<String>,
+        /// Días hacia atrás.
+        #[arg(short, long, default_value_t = 30)]
+        days: u32,
+        /// Máximo de sesiones a mostrar.
+        #[arg(short = 'n', long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Entra en una sesión: la retoma en su carpeta con su agente (o la bifurca con --fork).
+    Resume {
+        /// Id de la sesión (basta el principio, p. ej. 3b5d2963) o agente:id.
+        id: String,
+        /// Crea una copia de la conversación y deja la original intacta.
+        #[arg(long)]
+        fork: bool,
+        /// Días hacia atrás en los que buscarla.
+        #[arg(short, long, default_value_t = 90)]
+        days: u32,
+        /// Solo imprime la carpeta y el comando, sin ejecutarlo.
+        #[arg(long)]
+        print: bool,
+    },
     /// Crea el config.toml por defecto e imprime las rutas.
     Init,
 }
@@ -126,6 +154,18 @@ fn real_main() -> Result<()> {
         }) => cmd_hook(harness, event, payload),
         Some(Cmd::Setup { harness }) => cmd_setup(&harness),
         Some(Cmd::Usage { days, json, top }) => cmd_usage(days, json, top),
+        Some(Cmd::Sessions {
+            query,
+            days,
+            limit,
+            json,
+        }) => cmd_sessions(&query.join(" "), days, limit, json),
+        Some(Cmd::Resume {
+            id,
+            fork,
+            days,
+            print,
+        }) => cmd_resume(&id, fork, days, print),
         Some(Cmd::Init) => {
             let p = Config::init()?;
             println!("config:      {}", p.display());
@@ -229,6 +269,124 @@ fn print_agents(out: &mut impl Write, agents: &[AgentInfo]) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn load_sessions(days: u32) -> Vec<turan_core::usage::SessionInfo> {
+    use turan_core::usage::{start_of_days_ago, Scanner};
+    let mut sc = Scanner::new(start_of_days_ago(days.max(1)));
+    sc.refresh();
+    sc.sessions()
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
+    }
+}
+
+fn cmd_sessions(query: &str, days: u32, limit: usize, json: bool) -> Result<()> {
+    use turan_core::usage::{fmt_ago, fmt_tokens};
+    let all = load_sessions(days);
+    let found: Vec<_> = all.iter().filter(|s| s.matches(query)).collect();
+    if json {
+        println!("{}", serde_json::to_string(&found)?);
+        return Ok(());
+    }
+    let mut out = std::io::stdout().lock();
+    if found.is_empty() {
+        writeln!(
+            out,
+            "No hay sesiones{} en los últimos {days} días.",
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!(" que coincidan con «{query}»")
+            }
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{:<9} {:<8} {:<11} {:<24} {:>7}  TÍTULO",
+        "ID", "AGENTE", "ACTIVIDAD", "PROYECTO", "TOKENS"
+    )?;
+    for s in found.iter().take(limit) {
+        writeln!(
+            out,
+            "{:<9} {:<8} {:<11} {:<24} {:>7}  {}",
+            s.short_id(),
+            s.harness,
+            fmt_ago(s.updated),
+            trunc(&s.project, 24),
+            fmt_tokens(s.tokens.total()),
+            trunc(&s.title, 70)
+        )?;
+    }
+    if found.len() > limit {
+        writeln!(
+            out,
+            "… y {} más (usa -n o filtra por texto)",
+            found.len() - limit
+        )?;
+    }
+    writeln!(
+        out,
+        "\nEntra en una con: turan resume <ID>   (--fork para bifurcarla)"
+    )?;
+    Ok(())
+}
+
+fn cmd_resume(key: &str, fork: bool, days: u32, print: bool) -> Result<()> {
+    let cfg = Config::load()?;
+    let all = load_sessions(days);
+    let found: Vec<_> = all.iter().filter(|s| s.is(key)).collect();
+    let s = match found.as_slice() {
+        [] => bail!(
+            "no hay ninguna sesión «{key}» en los últimos {days} días (mira `turan sessions`)"
+        ),
+        [s] => *s,
+        many => {
+            let ids: Vec<String> = many
+                .iter()
+                .take(5)
+                .map(|s| format!("{}:{}", s.harness, s.id))
+                .collect();
+            bail!("«{key}» es ambiguo: {}", ids.join(", "))
+        }
+    };
+    let h = cfg
+        .harnesses()
+        .into_iter()
+        .find(|h| h.id == s.harness)
+        .with_context(|| format!("harness desconocido: {}", s.harness))?;
+    let Some(line) = h.session_command(&s.id, fork) else {
+        let alt = if fork { &h.fork } else { &h.resume };
+        bail!(
+            "{} no permite {} una sesión concreta{}",
+            h.name,
+            if fork { "bifurcar" } else { "retomar" },
+            alt.as_ref()
+                .map(|c| format!("; en su carpeta, `{c}` abre la última"))
+                .unwrap_or_default()
+        );
+    };
+    let cwd = s
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or(std::env::current_dir()?);
+    if print {
+        println!("{}\n{line}", cwd.display());
+        return Ok(());
+    }
+    eprintln!("turan: {} · {} · {line}", s.title, cwd.display());
+    let mut cmd = turan_core::harness::command_from_line(&line)
+        .with_context(|| format!("no se encuentra {} en el PATH", h.program()))?;
+    let status = cmd.current_dir(&cwd).status()?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn cmd_usage(days: u32, json: bool, top: usize) -> Result<()> {
@@ -379,7 +537,7 @@ fn cmd_harnesses(json: bool) -> Result<()> {
     if json {
         let v: Vec<_> = hs
             .iter()
-            .map(|h| serde_json::json!({ "id": h.id, "name": h.name, "command": h.command, "resume": h.resume, "fork": h.fork, "installed": h.installed() }))
+            .map(|h| serde_json::json!({ "id": h.id, "name": h.name, "command": h.command, "resume": h.resume, "fork": h.fork, "resume_id": h.resume_id, "fork_id": h.fork_id, "installed": h.installed() }))
             .collect();
         println!("{}", serde_json::to_string(&v)?);
         return Ok(());

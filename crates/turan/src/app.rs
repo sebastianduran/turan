@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use turan_core::harness::DEFAULT_WAITING;
-use turan_core::usage::{self, Scanner, Summary};
+use turan_core::usage::{self, Scanner, SessionInfo, Summary};
 use turan_core::{AgentInfo, AgentStatus, Config, Detector, Harness, PaneRef, TabSpec, Workspace};
 
 pub struct Tab {
@@ -43,6 +43,12 @@ pub enum Action {
     SaveWorkspace,
     RenameTab,
     Usage,
+    /// Navegador de sesiones (historial de conversaciones de los agentes).
+    Sessions,
+    /// Opciones para una sesión del historial.
+    SessionMenu(Box<SessionInfo>),
+    /// Salta a la pestaña y panel de un agente de turan (`AgentInfo::id`).
+    FocusAgent(String),
     /// Abre una pestaña para un agente externo: `command` en `cwd`, cerrando antes
     /// el proceso `kill` (pid, inicio) si se indica.
     OpenAgent {
@@ -53,6 +59,15 @@ pub enum Action {
     },
     Help,
     Quit,
+}
+
+/// Recorta a `n` caracteres con «…».
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
+    }
 }
 
 pub struct PickItem {
@@ -67,6 +82,8 @@ pub struct Picker {
     pub items: Vec<PickItem>,
     pub filter: String,
     pub sel: usize,
+    /// Ocupa casi todo el ancho (listas con textos largos).
+    pub wide: bool,
 }
 
 impl Picker {
@@ -114,14 +131,27 @@ pub struct UsageReport {
     pub took: Duration,
 }
 
+/// Petición al hilo que lee los historiales de los agentes.
+enum UsageReq {
+    Report,
+    Sessions,
+}
+
+enum UsageRes {
+    Report(UsageReport),
+    Sessions(Vec<SessionInfo>),
+}
+
 pub struct UsageView {
     pub period: usize,
     pub scroll: u16,
     pub report: Option<UsageReport>,
     pub loading: bool,
     last_request: Option<Instant>,
-    tx: Option<Sender<()>>,
-    rx: Option<Receiver<UsageReport>>,
+    tx: Option<Sender<UsageReq>>,
+    rx: Option<Receiver<UsageRes>>,
+    /// Se pidió el navegador de sesiones y se espera la lista.
+    sessions_pending: bool,
 }
 
 pub struct App {
@@ -218,6 +248,7 @@ impl App {
                 last_request: None,
                 tx: None,
                 rx: None,
+                sessions_pending: false,
             },
         };
         app.load_tabs(&workspace)?;
@@ -537,7 +568,8 @@ impl App {
             KeyCode::Char('x') => Action::ClosePane,
             KeyCode::Char('v') | KeyCode::Char('|') | KeyCode::Char('%') => Action::Split,
             KeyCode::Char('o') => Action::NextPane,
-            KeyCode::Char('s') => Action::ToggleSidebar,
+            KeyCode::Char('b') => Action::ToggleSidebar,
+            KeyCode::Char('s') => Action::Sessions,
             KeyCode::Char('g') | KeyCode::Tab => Action::FocusSidebar,
             KeyCode::Char('w') => Action::PickWorkspace,
             KeyCode::Char('W') => Action::NewWorkspace,
@@ -609,6 +641,13 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(&i) = vis.get(p.sel) {
+                    if !p.items[i].enabled {
+                        // Opción no disponible: se explica y la lista sigue abierta.
+                        let why = p.items[i].detail.clone();
+                        self.mode = Mode::Picker(p);
+                        self.flash(why);
+                        return;
+                    }
                     let action = p.items[i].action.clone();
                     self.run_action(action);
                 }
@@ -783,6 +822,24 @@ impl App {
                     self.mode = Mode::Usage;
                     self.request_usage();
                 }
+                Action::Sessions => {
+                    if self.send_usage(UsageReq::Sessions) {
+                        self.usage.sessions_pending = true;
+                        self.flash("leyendo las sesiones de los agentes…");
+                    }
+                }
+                Action::SessionMenu(s) => self.open_session_menu(&s),
+                Action::FocusAgent(id) => {
+                    let target = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == id)
+                        .and_then(|a| Some((a.tab?, a.pane?)));
+                    if let Some((t, p)) = target.filter(|(t, _)| *t < self.tabs.len()) {
+                        self.activate(t);
+                        self.tabs[t].focus = p.min(self.tabs[t].panes.len().saturating_sub(1));
+                    }
+                }
                 Action::OpenAgent {
                     name,
                     cwd,
@@ -867,6 +924,7 @@ impl App {
             items,
             filter: String::new(),
             sel: 0,
+            wide: false,
         });
     }
 
@@ -892,11 +950,12 @@ impl App {
             items,
             filter: String::new(),
             sel: 0,
+            wide: false,
         });
     }
 
     fn open_palette(&mut self) {
-        let entries: [(&str, &str, Action); 15] = [
+        let entries: [(&str, &str, Action); 16] = [
             ("Nueva pestaña", "c", Action::NewTab),
             ("Lanzar agente…", "a", Action::PickHarness),
             ("Cambiar de workspace…", "w", Action::PickWorkspace),
@@ -908,7 +967,8 @@ impl App {
             ("Siguiente pestaña", "n", Action::NextTab),
             ("Pestaña anterior", "p", Action::PrevTab),
             ("Renombrar pestaña", "r", Action::RenameTab),
-            ("Mostrar/ocultar agentes", "s", Action::ToggleSidebar),
+            ("Sesiones de los agentes…", "s", Action::Sessions),
+            ("Mostrar/ocultar agentes", "b", Action::ToggleSidebar),
             ("Uso de modelos", "u", Action::Usage),
             ("Ayuda", "?", Action::Help),
             ("Salir", "q", Action::Quit),
@@ -927,6 +987,7 @@ impl App {
             items,
             filter: String::new(),
             sel: 0,
+            wide: false,
         });
     }
 }
@@ -1001,15 +1062,154 @@ impl App {
             items,
             filter: String::new(),
             sel: 0,
+            wide: false,
+        });
+    }
+
+    // ─────────────────────────── sesiones ───────────────────────────
+
+    /// Lista de conversaciones de los agentes (últimos 30 días); se filtra escribiendo.
+    fn open_sessions_picker(&mut self, sessions: Vec<SessionInfo>) {
+        // Solo si no hay otro overlay abierto (el usuario pudo cambiar de modo mientras se leía).
+        if !matches!(self.mode, Mode::Normal | Mode::Prefix | Mode::Sidebar) {
+            return;
+        }
+        self.status = None;
+        if sessions.is_empty() {
+            self.flash("no hay sesiones de agentes en los últimos 30 días");
+            return;
+        }
+        let n = sessions.len();
+        let items = sessions
+            .into_iter()
+            .map(|s| {
+                let resumable = self
+                    .harnesses
+                    .iter()
+                    .any(|h| h.id == s.harness && h.resume_id.is_some());
+                PickItem {
+                    label: trunc(&s.title, 64),
+                    detail: format!(
+                        "{} · {} · {} · {}{}",
+                        s.harness,
+                        s.project,
+                        usage::fmt_ago(s.updated),
+                        usage::fmt_tokens(s.tokens.total()),
+                        if resumable {
+                            ""
+                        } else {
+                            " · no se puede retomar"
+                        }
+                    ),
+                    enabled: true,
+                    action: Action::SessionMenu(Box::new(s)),
+                }
+            })
+            .collect();
+        self.mode = Mode::Picker(Picker {
+            title: format!(" Sesiones de los agentes · {n} en 30 días · escribe para filtrar "),
+            items,
+            filter: String::new(),
+            sel: 0,
+            wide: true,
+        });
+    }
+
+    /// Opciones para una sesión del historial: retomarla, bifurcarla o abrir su carpeta.
+    fn open_session_menu(&mut self, s: &SessionInfo) {
+        let Some(h) = self.harnesses.iter().find(|h| h.id == s.harness).cloned() else {
+            self.flash(format!("harness desconocido: {}", s.harness));
+            return;
+        };
+        let dir = s.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
+        let (cwd, where_) = match &dir {
+            Some(d) => (d.clone(), d.display().to_string()),
+            None => (
+                self.current_cwd(),
+                "su carpeta no existe o no se conoce: se abre en la actual".into(),
+            ),
+        };
+        let open = |name: &str, command: Option<String>| Action::OpenAgent {
+            name: name.into(),
+            cwd: cwd.clone(),
+            command,
+            kill: None,
+        };
+        // Si ya corre en una pestaña de turan, lo primero es ir a ella.
+        let running = self
+            .agents
+            .iter()
+            .find(|a| a.harness == s.harness && a.tab.is_some() && a.command.contains(&s.id));
+        let mut items = Vec::new();
+        if let Some(a) = running {
+            items.push(PickItem {
+                label: "Ir a su pestaña".into(),
+                detail: format!("ya corre en «{}»", a.tab_name.clone().unwrap_or_default()),
+                action: Action::FocusAgent(a.id.clone()),
+                enabled: true,
+            });
+        }
+        match h.session_command(&s.id, false) {
+            Some(c) => items.push(PickItem {
+                label: "Retomar la conversación".into(),
+                detail: c.clone(),
+                action: open(&h.id, Some(c)),
+                enabled: true,
+            }),
+            None => items.push(PickItem {
+                label: "Retomar la conversación".into(),
+                detail: format!(
+                    "{} no permite retomar una sesión concreta{}",
+                    h.name,
+                    h.resume
+                        .as_ref()
+                        .map(|r| format!(" (en su carpeta, {r} abre la última)"))
+                        .unwrap_or_default()
+                ),
+                action: open(&h.id, h.resume.clone()),
+                enabled: false,
+            }),
+        }
+        if let Some(c) = h.session_command(&s.id, true) {
+            items.push(PickItem {
+                label: "Bifurcar: copia nueva, la original no cambia".into(),
+                detail: c.clone(),
+                action: open(&h.id, Some(c)),
+                enabled: true,
+            });
+        }
+        items.push(PickItem {
+            label: format!("Nueva sesión de {} en su carpeta", h.name),
+            detail: h.command.clone(),
+            action: open(&h.id, Some(h.command.clone())),
+            enabled: true,
+        });
+        items.push(PickItem {
+            label: "Shell en su carpeta".into(),
+            detail: where_.clone(),
+            action: open("shell", None),
+            enabled: true,
+        });
+        let mut title = format!(" {} · {} ", h.name, trunc(&s.title, 50));
+        if dir.is_none() {
+            title.push_str("· carpeta desconocida ");
+        }
+        self.mode = Mode::Picker(Picker {
+            title,
+            items,
+            filter: String::new(),
+            sel: 0,
+            wide: true,
         });
     }
 
     // ─────────────────────────── uso de modelos ───────────────────────────
 
-    /// Pide un recálculo al hilo de estadísticas (lo crea la primera vez).
-    fn request_usage(&mut self) {
+    /// Envía una petición al hilo que lee los historiales (lo crea la primera vez). Un solo
+    /// `Scanner` sirve a la vista de uso y al navegador de sesiones, con lectura incremental.
+    fn send_usage(&mut self, req: UsageReq) -> bool {
         if self.usage.tx.is_none() {
-            let (req_tx, req_rx) = mpsc::channel::<()>();
+            let (req_tx, req_rx) = mpsc::channel::<UsageReq>();
             let (res_tx, res_rx) = mpsc::channel();
             let wake = self.wake_tx.clone();
             let prices = self.cfg.prices.clone();
@@ -1018,35 +1218,59 @@ impl App {
                 .spawn(move || {
                     let longest = USAGE_PERIODS.iter().map(|p| p.1).max().unwrap_or(30);
                     let mut sc = Scanner::new(usage::start_of_days_ago(longest));
-                    while req_rx.recv().is_ok() {
-                        while req_rx.try_recv().is_ok() {}
+                    while let Ok(first) = req_rx.recv() {
+                        // Agrupa las peticiones acumuladas: una lectura atiende a todas.
+                        let (mut report, mut sessions) = (false, false);
+                        for r in std::iter::once(first).chain(req_rx.try_iter()) {
+                            match r {
+                                UsageReq::Report => report = true,
+                                UsageReq::Sessions => sessions = true,
+                            }
+                        }
                         let t0 = Instant::now();
                         sc.refresh();
-                        let now = usage::now();
-                        let periods = USAGE_PERIODS
-                            .iter()
-                            .map(|(_, d)| sc.summarize(usage::start_of_days_ago(*d), now, &prices))
-                            .collect();
-                        let report = UsageReport {
-                            periods,
-                            at: Instant::now(),
-                            took: t0.elapsed(),
-                        };
-                        if res_tx.send(report).is_err() {
-                            break;
+                        let mut out = Vec::new();
+                        if sessions {
+                            out.push(UsageRes::Sessions(sc.sessions()));
+                        }
+                        if report {
+                            let now = usage::now();
+                            let periods = USAGE_PERIODS
+                                .iter()
+                                .map(|(_, d)| {
+                                    sc.summarize(usage::start_of_days_ago(*d), now, &prices)
+                                })
+                                .collect();
+                            out.push(UsageRes::Report(UsageReport {
+                                periods,
+                                at: Instant::now(),
+                                took: t0.elapsed(),
+                            }));
+                        }
+                        for r in out {
+                            if res_tx.send(r).is_err() {
+                                return;
+                            }
                         }
                         let _ = wake.try_send(());
                     }
                 });
             if spawned.is_err() {
-                self.flash("no se pudo iniciar el lector de estadísticas");
-                return;
+                self.flash("no se pudo iniciar el lector de historiales");
+                return false;
             }
             self.usage.tx = Some(req_tx);
             self.usage.rx = Some(res_rx);
         }
-        let sent = self.usage.tx.as_ref().is_some_and(|tx| tx.send(()).is_ok());
-        if sent {
+        self.usage
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(req).is_ok())
+    }
+
+    /// Pide un recálculo de las estadísticas de uso.
+    fn request_usage(&mut self) {
+        if self.send_usage(UsageReq::Report) {
             self.usage.loading = true;
             self.usage.last_request = Some(Instant::now());
         }
@@ -1055,11 +1279,22 @@ impl App {
     /// Recoge resultados y, con la vista abierta, refresca cada 30 s. Devuelve si cambió algo.
     fn poll_usage(&mut self) -> bool {
         let mut changed = false;
+        let mut sessions = None;
         if let Some(rx) = &self.usage.rx {
             while let Ok(r) = rx.try_recv() {
-                self.usage.report = Some(r);
-                self.usage.loading = false;
+                match r {
+                    UsageRes::Report(r) => {
+                        self.usage.report = Some(r);
+                        self.usage.loading = false;
+                    }
+                    UsageRes::Sessions(s) => sessions = Some(s),
+                }
                 changed = true;
+            }
+        }
+        if let Some(s) = sessions {
+            if std::mem::take(&mut self.usage.sessions_pending) {
+                self.open_sessions_picker(s);
             }
         }
         if matches!(self.mode, Mode::Usage)

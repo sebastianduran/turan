@@ -31,7 +31,24 @@ interface HarnessInfo {
   command: string;
   resume?: string | null;
   fork?: string | null;
+  resume_id?: string | null;
+  fork_id?: string | null;
   installed: boolean;
+}
+
+interface Session {
+  harness: string;
+  id: string;
+  title: string;
+  cwd: string | null;
+  project: string;
+  started: number;
+  updated: number;
+  model: string;
+  tokens: Tokens;
+  requests: number;
+  first_prompt: string | null;
+  last_prompt: string | null;
 }
 
 interface Tokens {
@@ -364,6 +381,111 @@ class UsageProvider implements vscode.TreeDataProvider<UsageNode> {
   }
 }
 
+// ───────────────────────────── Sesiones ────────────────────────────
+
+function ago(ts: number): string {
+  const m = Math.max(0, Math.floor((Date.now() / 1000 - ts) / 60));
+  if (m < 1) return "ahora";
+  if (m < 60) return `hace ${m} min`;
+  if (m < 1440) return `hace ${Math.floor(m / 60)} h`;
+  if (m < 2880) return "ayer";
+  return `hace ${Math.floor(m / 1440)} d`;
+}
+
+const SESSION_ICON: Record<string, string> = { claude: "sparkle", codex: "terminal", opencode: "code", gemini: "star-empty", qwen: "symbol-misc" };
+
+/** Historial de conversaciones de los agentes (`turan sessions --json`). */
+class SessionsProvider implements vscode.TreeDataProvider<Session> {
+  private readonly emitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeTreeData = this.emitter.event;
+  private sessions: Session[] = [];
+  private loading = false;
+  private loaded = false;
+  filter = "";
+
+  refresh() {
+    if (this.loading) return;
+    this.loading = true;
+    this.emitter.fire();
+    run(["sessions", "--json", "-n", "500"])
+      .then((out) => {
+        this.sessions = JSON.parse(out);
+        this.loaded = true;
+      })
+      .catch((e) => vscode.window.showErrorMessage(`turan: ${(e as Error).message}`))
+      .finally(() => {
+        this.loading = false;
+        this.emitter.fire();
+      });
+  }
+
+  /** Carga la lista la primera vez que se muestra la vista. */
+  ensureLoaded() {
+    if (!this.loaded) this.refresh();
+  }
+
+  async chooseFilter() {
+    const v = await vscode.window.showInputBox({
+      prompt: "Filtrar sesiones por título, proyecto, agente o modelo (vacío = todas)",
+      value: this.filter,
+    });
+    if (v === undefined) return;
+    this.filter = v.trim();
+    this.emitter.fire();
+  }
+
+  getTreeItem(s: Session): vscode.TreeItem {
+    const item = new vscode.TreeItem(s.title);
+    item.iconPath = new vscode.ThemeIcon(SESSION_ICON[s.harness] ?? "comment-discussion");
+    item.description = `${s.harness} · ${s.project} · ${ago(s.updated)}`;
+    const md = new vscode.MarkdownString();
+    md.appendMarkdown(`**${s.title}**\n\n`);
+    md.appendMarkdown(`${s.harness} · ${s.model} · ${fmtTokens(s.tokens.input + s.tokens.output + s.tokens.cache_read + s.tokens.cache_write)} tokens · ${s.requests} peticiones\n\n`);
+    md.appendMarkdown(`${s.cwd ?? "carpeta desconocida"}\n\n`);
+    if (s.first_prompt) md.appendMarkdown(`*Primer mensaje:* ${s.first_prompt}\n\n`);
+    if (s.last_prompt && s.last_prompt !== s.first_prompt) md.appendMarkdown(`*Último:* ${s.last_prompt}\n\n`);
+    md.appendMarkdown(`\`${s.id}\``);
+    item.tooltip = md;
+    item.contextValue = "session";
+    item.command = { command: "turan.openSession", title: "Abrir", arguments: [s] };
+    return item;
+  }
+
+  getChildren(): Session[] {
+    const words = this.filter.toLowerCase().split(/\s+/).filter(Boolean);
+    return this.sessions.filter((s) => {
+      const hay = [s.harness, s.title, s.project, s.cwd, s.model, s.id, s.first_prompt, s.last_prompt].join(" ").toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }
+}
+
+/** Retoma o bifurca una sesión en una terminal nueva (`turan resume`, que entra en su carpeta). */
+async function openSession(s: Session) {
+  let hs: HarnessInfo[] = [];
+  try {
+    hs = JSON.parse(await run(["harnesses", "--json"]));
+  } catch (e) {
+    vscode.window.showErrorMessage(`turan: ${(e as Error).message}`);
+    return;
+  }
+  const h = hs.find((x) => x.id === s.harness);
+  type Opt = vscode.QuickPickItem & { args?: string[] };
+  const key = `${s.harness}:${s.id}`;
+  const options: Opt[] = [];
+  if (h?.resume_id) options.push({ label: "$(debug-continue) Retomar la conversación", description: h.resume_id.replace("{id}", s.id), args: ["resume", key] });
+  if (h?.fork_id) options.push({ label: "$(repo-forked) Bifurcar (copia nueva, la original no cambia)", description: h.fork_id.replace("{id}", s.id), args: ["resume", key, "--fork"] });
+  if (!h?.resume_id) options.push({ label: "$(info) Este agente no permite retomar una sesión concreta", description: h?.resume ? `en su carpeta, ${h.resume} abre la última` : "" });
+  options.push({ label: "$(terminal) Terminal en su carpeta", description: s.cwd ?? "carpeta desconocida" });
+  const pick = await vscode.window.showQuickPick(options, { placeHolder: `${s.harness} · ${s.title}` });
+  if (!pick || pick.label.startsWith("$(info)")) return;
+  const cwd = s.cwd ?? folder();
+  const t = pick.args
+    ? vscode.window.createTerminal({ name: s.title.slice(0, 40), shellPath: bin(), shellArgs: pick.args, cwd, iconPath: new vscode.ThemeIcon("hubot") })
+    : vscode.window.createTerminal({ name: s.project, cwd });
+  t.show();
+}
+
 // ──────────────────────────── Workspaces ───────────────────────────
 
 class WorkspacesProvider implements vscode.TreeDataProvider<Workspace> {
@@ -496,6 +618,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   const agents = new AgentsProvider();
   const workspaces = new WorkspacesProvider();
   const usage = new UsageProvider();
+  const sessions = new SessionsProvider();
+  const sessionsView = vscode.window.createTreeView("turan.sessions", { treeDataProvider: sessions });
+  if (sessionsView.visible) sessions.ensureLoaded();
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   status.command = "turan.agents.focus";
@@ -516,6 +641,14 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand("turan.usageRefresh", () => usage.refresh()),
     vscode.commands.registerCommand("turan.usagePeriod", () => usage.choosePeriod()),
     vscode.commands.registerCommand("turan.resumeAgent", (a: Agent) => resumeAgent(a)),
+    sessionsView,
+    sessionsView.onDidChangeVisibility((e) => e.visible && sessions.ensureLoaded()),
+    vscode.commands.registerCommand("turan.sessionsRefresh", () => sessions.refresh()),
+    vscode.commands.registerCommand("turan.sessionsFilter", async () => {
+      await sessions.chooseFilter();
+      sessionsView.description = sessions.filter ? `«${sessions.filter}»` : undefined;
+    }),
+    vscode.commands.registerCommand("turan.openSession", (s: Session) => openSession(s)),
     status,
     vscode.commands.registerCommand("turan.open", () => openTuran()),
     vscode.commands.registerCommand("turan.launchAgent", launchAgent),
