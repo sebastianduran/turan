@@ -23,8 +23,9 @@ esac
 
 version="${TURAN_VERSION:-}"
 if [ -z "$version" ]; then
-  version=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" |
-    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+  # Sigue la redirección de /releases/latest (…/tag/vX.Y.Z): no gasta el límite de la API.
+  version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" |
+    sed -n 's|.*/tag/||p')
   [ -n "$version" ] || { echo "turan: no se pudo obtener la última versión" >&2; exit 1; }
 fi
 
@@ -32,7 +33,7 @@ asset="turan-$version-$target.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Descargando $asset…"
+echo "Descargando ${asset}..."
 curl -fsSL "https://github.com/$repo/releases/download/$version/$asset" -o "$tmp/$asset"
 tar xzf "$tmp/$asset" -C "$tmp"
 
