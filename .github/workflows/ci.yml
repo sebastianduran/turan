@@ -52,6 +52,16 @@ jobs:
           ./target/debug/turan sessions
           ./target/debug/turan sessions --json > /dev/null
           ! ./target/debug/turan resume no-existe --print
+          # Equipos: plantilla, tablero y buzón (sin la interfaz abierta).
+          T="$PWD/target/debug/turan"
+          mkdir -p "$RUNNER_TEMP/equipo" && cd "$RUNNER_TEMP/equipo"
+          "$T" team init
+          "$T" task add Prueba --to cto
+          TURAN_ROLE=cto "$T" task done 1 --note hecha
+          "$T" task list --all
+          "$T" send ceo hola
+          "$T" team status
+          ! "$T" wait cto -t 1
 
   vscode:
     runs-on: ubuntu-latest

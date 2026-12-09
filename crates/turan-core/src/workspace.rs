@@ -19,6 +19,9 @@ pub struct TabSpec {
     /// Si existe, la pestaña se divide y el segundo panel ejecuta este comando ("" = solo shell).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<String>,
+    /// Rol del equipo que ocupa la pestaña (ver [`crate::team`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 impl TabSpec {
@@ -28,6 +31,7 @@ impl TabSpec {
             cwd: None,
             command: None,
             split: None,
+            role: None,
         }
     }
 }
@@ -41,6 +45,9 @@ pub struct Workspace {
     /// Variables de entorno extra para todos los paneles.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Raíz del equipo (carpeta con `equipo.toml`) si el workspace es un equipo de agentes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<PathBuf>,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -63,6 +70,7 @@ impl Workspace {
             root: root.into(),
             tabs: Vec::new(),
             env: BTreeMap::new(),
+            team: None,
         }
     }
 
@@ -157,7 +165,9 @@ mod tests {
             cwd: Some("api".into()),
             command: Some("claude".into()),
             split: Some(String::new()),
+            role: Some("cto".into()),
         });
+        ws.team = Some("/tmp/demo".into());
         let text = toml::to_string_pretty(&ws).unwrap();
         let back: Workspace = toml::from_str(&text).unwrap();
         assert_eq!(ws, back);

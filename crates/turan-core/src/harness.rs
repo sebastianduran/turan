@@ -172,6 +172,10 @@ pub const DEFAULT_WAITING: &[&str] = &[
     "press enter to",
     "waiting for your",
     "¿deseas",
+    "enter to confirm",
+    "esc to cancel",
+    "trust this folder",
+    "trust the files",
 ];
 
 /// Harnesses integrados. Los que no conozcas se añaden en `config.toml`.

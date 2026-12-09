@@ -387,8 +387,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         .map(|(m, _)| m.clone())
         .unwrap_or_default();
     let count = |s| app.agents.iter().filter(|a| a.status == s).count();
+    let mail = match &app.team {
+        Some(t) if t.unread > 0 => format!("✉ {}  ", t.unread),
+        _ => String::new(),
+    };
     let right = format!(
-        "{} trabajando  {} esperan  {} inactivos ",
+        "{mail}{} trabajando  {} esperan  {} inactivos ",
         count(AgentStatus::Working),
         count(AgentStatus::Waiting),
         count(AgentStatus::Idle)
@@ -496,6 +500,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("v · o · x", "dividir · cambiar panel · cerrar panel"),
         ("g / Tab", "agentes: ↑↓ y Enter salta o retoma"),
         ("s", "sesiones: historial de los agentes, Enter retoma"),
+        ("e", "equipo: roles, tareas y mensajes para ti"),
         ("b", "mostrar/ocultar la barra de agentes"),
         ("w · W · S", "cambiar · crear · guardar workspace"),
         ("r", "renombrar pestaña"),

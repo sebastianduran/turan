@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use turan_core::harness::DEFAULT_WAITING;
+use turan_core::team::{self, Team};
 use turan_core::usage::{self, Scanner, SessionInfo, Summary};
 use turan_core::{AgentInfo, AgentStatus, Config, Detector, Harness, PaneRef, TabSpec, Workspace};
 
@@ -23,6 +24,8 @@ pub struct Tab {
     pub focus: usize,
     /// Un agente de esta pestaña terminó o pide input mientras no la mirabas.
     pub attention: bool,
+    /// Rol del equipo que ocupa la pestaña.
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +48,10 @@ pub enum Action {
     Usage,
     /// Navegador de sesiones (historial de conversaciones de los agentes).
     Sessions,
+    /// Vista del equipo: roles, tareas y mensajes para ti.
+    Team,
+    /// Salta a una pestaña.
+    FocusTab(usize),
     /// Opciones para una sesión del historial.
     SessionMenu(Box<SessionInfo>),
     /// Salta a la pestaña y panel de un agente de turan (`AgentInfo::id`).
@@ -179,6 +186,10 @@ pub struct App {
     agents_rx: Receiver<Vec<AgentInfo>>,
     prev_status: HashMap<String, AgentStatus>,
     pub usage: UsageView,
+    /// Equipo de agentes del workspace, si lo es.
+    pub team: Option<TeamRt>,
+    /// Última tecla o pegado del usuario (no se le escriben mensajes encima).
+    last_input: Instant,
 }
 
 impl App {
@@ -250,6 +261,8 @@ impl App {
                 rx: None,
                 sessions_pending: false,
             },
+            team: None,
+            last_input: Instant::now() - Duration::from_secs(60),
         };
         app.load_tabs(&workspace)?;
         Ok(app)
@@ -269,6 +282,9 @@ impl App {
                 dirty = true;
             }
             if self.poll_usage() {
+                dirty = true;
+            }
+            if self.team_tick() {
                 dirty = true;
             }
             if dirty || last_draw.elapsed() >= Duration::from_millis(200) {
@@ -293,6 +309,11 @@ impl App {
         if self.ws_saved {
             let _ = self.save_workspace();
         }
+        // Los agentes de las pestañas mueren con turan, como en cualquier terminal. Cerrar el
+        // shell no basta: Git Bash en Windows los deja huérfanos.
+        for a in self.agents.iter().filter(|a| a.tab.is_some()) {
+            turan_core::detect::terminate(a.pid, a.started_at);
+        }
         Ok(())
     }
 
@@ -306,15 +327,26 @@ impl App {
         &self,
         cwd: &Path,
         command: Option<String>,
+        role: Option<&str>,
         rows: u16,
         cols: u16,
     ) -> Result<Pane> {
+        let mut env = self.workspace.env.clone();
+        if let Some(t) = &self.team {
+            env.insert(
+                "TURAN_TEAM".into(),
+                t.team.root.to_string_lossy().into_owned(),
+            );
+            if let Some(r) = role {
+                env.insert("TURAN_ROLE".into(), r.into());
+            }
+        }
         Pane::spawn(
             SpawnOpts {
                 shell: &self.shell.0,
                 args: &self.shell.1,
                 cwd,
-                env: &self.workspace.env,
+                env: &env,
                 rows,
                 cols,
                 scrollback: self.cfg.scrollback,
@@ -330,16 +362,18 @@ impl App {
         cwd: PathBuf,
         command: Option<String>,
         split: Option<String>,
+        role: Option<String>,
     ) -> Result<()> {
         let (rows, cols) = (self.body.height, self.body.width);
+        let r = role.as_deref();
         let mut panes = Vec::new();
         if let Some(second) = split {
             let half = cols.saturating_sub(1) / 2;
-            panes.push(self.spawn_pane(&cwd, command, rows, half)?);
+            panes.push(self.spawn_pane(&cwd, command, r, rows, half)?);
             let second = (!second.trim().is_empty()).then_some(second);
-            panes.push(self.spawn_pane(&cwd, second, rows, half)?);
+            panes.push(self.spawn_pane(&cwd, second, r, rows, half)?);
         } else {
-            panes.push(self.spawn_pane(&cwd, command, rows, cols)?);
+            panes.push(self.spawn_pane(&cwd, command, r, rows, cols)?);
         }
         self.tabs.push(Tab {
             name,
@@ -347,6 +381,7 @@ impl App {
             panes,
             focus: 0,
             attention: false,
+            role,
         });
         self.active = self.tabs.len() - 1;
         self.sync_refs();
@@ -356,14 +391,27 @@ impl App {
     fn load_tabs(&mut self, ws: &Workspace) -> Result<()> {
         self.tabs.clear();
         self.active = 0;
+        self.team = None;
+        if let Some(root) = &ws.team {
+            match Team::load(root) {
+                Ok(t) => self.team = Some(TeamRt::new(t)),
+                Err(e) => self.flash(format!("equipo: {e:#}")),
+            }
+        }
         for t in &ws.tabs {
             let cwd = ws.tab_cwd(t);
-            if let Err(e) = self.new_tab(t.name.clone(), cwd, t.command.clone(), t.split.clone()) {
+            let (name, cmd, split, role) = (
+                t.name.clone(),
+                t.command.clone(),
+                t.split.clone(),
+                t.role.clone(),
+            );
+            if let Err(e) = self.new_tab(name, cwd, cmd, split, role) {
                 self.flash(format!("error abriendo '{}': {e}", t.name));
             }
         }
         if self.tabs.is_empty() {
-            self.new_tab("shell".into(), ws.root.clone(), None, None)?;
+            self.new_tab("shell".into(), ws.root.clone(), None, None, None)?;
         }
         self.active = 0;
         self.sync_refs();
@@ -388,6 +436,7 @@ impl App {
                         tab: ti,
                         pane: pi,
                         tab_name: t.name.clone(),
+                        key: p.key.clone(),
                     })
                 })
             })
@@ -487,6 +536,9 @@ impl App {
     // ─────────────────────────── entrada ────────────────────────────
 
     fn on_event(&mut self, ev: Event) {
+        if matches!(ev, Event::Key(_) | Event::Paste(_)) {
+            self.last_input = Instant::now();
+        }
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Paste(text) => match &mut self.mode {
@@ -570,6 +622,7 @@ impl App {
             KeyCode::Char('o') => Action::NextPane,
             KeyCode::Char('b') => Action::ToggleSidebar,
             KeyCode::Char('s') => Action::Sessions,
+            KeyCode::Char('e') => Action::Team,
             KeyCode::Char('g') | KeyCode::Tab => Action::FocusSidebar,
             KeyCode::Char('w') => Action::PickWorkspace,
             KeyCode::Char('W') => Action::NewWorkspace,
@@ -735,12 +788,12 @@ impl App {
                 Action::NewTab => {
                     let name = format!("shell{}", self.tabs.len() + 1);
                     let cwd = self.current_cwd();
-                    self.new_tab(name, cwd, None, None)?;
+                    self.new_tab(name, cwd, None, None, None)?;
                 }
                 Action::LaunchHarness(i) => {
                     let h = self.harnesses[i].clone();
                     let cwd = self.current_cwd();
-                    self.new_tab(h.id.clone(), cwd, Some(h.command.clone()), None)?;
+                    self.new_tab(h.id.clone(), cwd, Some(h.command.clone()), None, None)?;
                     self.flash(format!("lanzando {}…", h.name));
                 }
                 Action::OpenWorkspace(name) => {
@@ -759,7 +812,8 @@ impl App {
                 Action::Split => {
                     let cwd = self.current_cwd();
                     let (rows, cols) = (self.body.height, self.body.width / 2);
-                    let pane = self.spawn_pane(&cwd, None, rows, cols)?;
+                    let role = self.tabs.get(self.active).and_then(|t| t.role.clone());
+                    let pane = self.spawn_pane(&cwd, None, role.as_deref(), rows, cols)?;
                     if let Some(t) = self.tabs.get_mut(self.active) {
                         t.panes.push(pane);
                         t.focus = t.panes.len() - 1;
@@ -822,6 +876,8 @@ impl App {
                     self.mode = Mode::Usage;
                     self.request_usage();
                 }
+                Action::Team => self.open_team_view(),
+                Action::FocusTab(i) => self.activate(i),
                 Action::Sessions => {
                     if self.send_usage(UsageReq::Sessions) {
                         self.usage.sessions_pending = true;
@@ -851,7 +907,7 @@ impl App {
                             anyhow::bail!("no se pudo cerrar el proceso {pid}");
                         }
                     }
-                    self.new_tab(name, cwd, command, None)?;
+                    self.new_tab(name, cwd, command, None, None)?;
                 }
                 Action::Help => self.mode = Mode::Help,
                 Action::Quit => self.quit = true,
@@ -895,6 +951,7 @@ impl App {
                     .panes
                     .get(1)
                     .map(|p| p.command.clone().unwrap_or_default()),
+                role: t.role.clone(),
             })
             .collect();
         let p = self.workspace.save()?;
@@ -955,7 +1012,7 @@ impl App {
     }
 
     fn open_palette(&mut self) {
-        let entries: [(&str, &str, Action); 16] = [
+        let entries: [(&str, &str, Action); 17] = [
             ("Nueva pestaña", "c", Action::NewTab),
             ("Lanzar agente…", "a", Action::PickHarness),
             ("Cambiar de workspace…", "w", Action::PickWorkspace),
@@ -968,6 +1025,7 @@ impl App {
             ("Pestaña anterior", "p", Action::PrevTab),
             ("Renombrar pestaña", "r", Action::RenameTab),
             ("Sesiones de los agentes…", "s", Action::Sessions),
+            ("Equipo: roles, tareas y mensajes", "e", Action::Team),
             ("Mostrar/ocultar agentes", "b", Action::ToggleSidebar),
             ("Uso de modelos", "u", Action::Usage),
             ("Ayuda", "?", Action::Help),
@@ -1348,4 +1406,269 @@ fn is_waiting(text: &str, extra: &[String]) -> bool {
     let t = text.to_lowercase();
     DEFAULT_WAITING.iter().any(|p| t.contains(p))
         || extra.iter().any(|p| t.contains(&p.to_lowercase()))
+}
+
+// ─────────────────────────────── equipo ───────────────────────────────
+
+/// Pausa entre pegar un mensaje y pulsar Enter: algunos agentes toman un Enter
+/// inmediato como parte del pegado.
+const ENTER_DELAY: Duration = Duration::from_millis(350);
+/// Tras entregar un mensaje a un rol, espera antes de entregarle otro.
+const DELIVERY_COOLDOWN: Duration = Duration::from_secs(3);
+/// No se escribe en la pestaña visible si el usuario tecleó hace menos de esto.
+const TYPING_GRACE: Duration = Duration::from_secs(4);
+
+/// Rol, su estado y el panel (pestaña, panel) donde corre su agente.
+type RoleTarget = (String, &'static str, Option<(usize, usize)>);
+
+/// Estado del equipo dentro de la interfaz: entrega el buzón y publica `state.json`.
+pub struct TeamRt {
+    pub team: Team,
+    pub state: team::TeamState,
+    last_tick: Instant,
+    last_write: Instant,
+    /// Enter pendientes tras pegar un mensaje: (pestaña, panel, cuándo).
+    enters: Vec<(usize, usize, Instant)>,
+    cooldown: HashMap<String, Instant>,
+    /// Mensajes para el usuario que aún no ha visto en la vista de equipo.
+    pub unread: usize,
+}
+
+impl TeamRt {
+    fn new(team: Team) -> Self {
+        Self {
+            team,
+            state: team::TeamState::default(),
+            last_tick: Instant::now() - Duration::from_secs(10),
+            last_write: Instant::now() - Duration::from_secs(10),
+            enters: Vec::new(),
+            cooldown: HashMap::new(),
+            unread: 0,
+        }
+    }
+}
+
+impl App {
+    /// Estado de cada rol y panel donde corre su agente.
+    fn role_targets(&self, rt: &TeamRt) -> Vec<RoleTarget> {
+        rt.team
+            .file
+            .roles
+            .iter()
+            .map(|r| {
+                let Some(ti) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.role.as_deref() == Some(&r.id))
+                else {
+                    return (r.id.clone(), "cerrado", None);
+                };
+                let Some(a) = self.agents.iter().find(|a| a.tab == Some(ti)) else {
+                    return (r.id.clone(), "sin agente", None);
+                };
+                let pi = a.pane.unwrap_or(0);
+                let pane = self.tabs[ti].panes.get(pi);
+                let busy = pane.is_some_and(|p| p.since_output() < Duration::from_millis(1500));
+                let patterns = self
+                    .harnesses
+                    .iter()
+                    .find(|h| h.id == a.harness)
+                    .map(|h| h.waiting_patterns.as_slice())
+                    .unwrap_or_default();
+                // Se mira la pantalla ahora: escribir en un diálogo (permisos, confianza en
+                // la carpeta…) respondería por el usuario.
+                let dialog = pane.is_some_and(|p| is_waiting(&p.tail_text(10), patterns));
+                let status = if busy {
+                    AgentStatus::Working
+                } else if a.status == AgentStatus::Waiting || dialog {
+                    AgentStatus::Waiting
+                } else {
+                    AgentStatus::Idle
+                };
+                (r.id.clone(), status.label(), Some((ti, pi)))
+            })
+            .collect()
+    }
+
+    /// Entrega mensajes y actualiza el estado del equipo. Devuelve si hay que redibujar.
+    fn team_tick(&mut self) -> bool {
+        let Some(mut rt) = self.team.take() else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut dirty = false;
+
+        // Enter de los mensajes pegados hace un momento.
+        let tabs = &self.tabs;
+        rt.enters.retain(|&(t, p, at)| {
+            if at > now {
+                return true;
+            }
+            if let Some(pane) = tabs.get(t).and_then(|x| x.panes.get(p)) {
+                pane.write(b"\r");
+            }
+            false
+        });
+
+        if now.duration_since(rt.last_tick) >= Duration::from_millis(500) {
+            rt.last_tick = now;
+            let secs = team::now_secs();
+            let targets = self.role_targets(&rt);
+            let mut changed = false;
+            for (id, status, _) in &targets {
+                let st = rt.state.roles.entry(id.clone()).or_default();
+                if st.status != *status {
+                    if *status == AgentStatus::Idle.label() {
+                        st.idle_since = secs;
+                    }
+                    st.status = status.to_string();
+                    changed = true;
+                }
+            }
+
+            let dir = rt.team.dir();
+            let mut served: Vec<String> = Vec::new();
+            for msg in team::pending(&dir) {
+                if msg.to == team::USER {
+                    if team::mark_delivered(&dir, &msg).is_ok() {
+                        rt.unread += 1;
+                        self.flash(format!("✉ {}: {} (prefijo + e)", msg.from, msg.text));
+                        dirty = true;
+                    }
+                    continue;
+                }
+                if served.contains(&msg.to) {
+                    continue; // uno por rol y vuelta
+                }
+                let Some((_, status, target)) = targets.iter().find(|(id, ..)| *id == msg.to)
+                else {
+                    // El rol ya no existe en equipo.toml.
+                    let _ = team::mark_delivered(&dir, &msg);
+                    self.flash(format!(
+                        "✉ descartado: '{}' no es un rol del equipo",
+                        msg.to
+                    ));
+                    continue;
+                };
+                served.push(msg.to.clone());
+                let Some((ti, pi)) = *target else { continue };
+                let cooling = rt.cooldown.get(&msg.to).is_some_and(|&t| t > now);
+                let typing = ti == self.active && self.last_input.elapsed() < TYPING_GRACE;
+                if *status != AgentStatus::Idle.label() || cooling || typing {
+                    continue;
+                }
+                let Some(pane) = self.tabs[ti].panes.get(pi) else {
+                    continue;
+                };
+                let text = msg.render();
+                let bytes = if pane.bracketed_paste() {
+                    format!("\x1b[200~{text}\x1b[201~")
+                } else {
+                    text
+                };
+                pane.write(bytes.as_bytes());
+                rt.enters.push((ti, pi, now + ENTER_DELAY));
+                rt.cooldown.insert(msg.to.clone(), now + DELIVERY_COOLDOWN);
+                let _ = team::mark_delivered(&dir, &msg);
+                let st = rt.state.roles.entry(msg.to.clone()).or_default();
+                st.delivered_at = secs;
+                changed = true;
+                if ti != self.active {
+                    self.tabs[ti].attention = true;
+                }
+                if msg.from != team::SYSTEM {
+                    self.flash(format!("✉ {} → {}", msg.from, msg.to));
+                }
+                dirty = true;
+            }
+
+            if changed || rt.last_write.elapsed() >= Duration::from_secs(3) {
+                rt.state.updated = secs;
+                if team::write_state(&dir, &rt.state).is_ok() {
+                    rt.last_write = now;
+                }
+            }
+        }
+        self.team = Some(rt);
+        dirty
+    }
+
+    fn open_team_view(&mut self) {
+        let Some(rt) = self.team.as_ref() else {
+            self.flash("este workspace no es un equipo (crea uno con `turan team init`)");
+            return;
+        };
+        let dir = rt.team.dir();
+        let board = team::read_board(&dir).unwrap_or_default();
+        let targets = self.role_targets(rt);
+        let mut items = Vec::new();
+        for r in &rt.team.file.roles {
+            let status = targets
+                .iter()
+                .find(|(id, ..)| *id == r.id)
+                .map(|t| t.1)
+                .unwrap_or("cerrado");
+            let open = board
+                .tasks
+                .iter()
+                .filter(|t| t.to.as_deref() == Some(&r.id) && t.status != team::TaskStatus::Done)
+                .count();
+            let tab = self
+                .tabs
+                .iter()
+                .position(|t| t.role.as_deref() == Some(&r.id));
+            items.push(PickItem {
+                label: format!("{:<10} {:<13} {open} tareas abiertas", r.id, status),
+                detail: r.title(),
+                action: tab.map(Action::FocusTab).unwrap_or(Action::Help),
+                enabled: tab.is_some(),
+            });
+        }
+        for t in board
+            .tasks
+            .iter()
+            .rev()
+            .filter(|t| t.status != team::TaskStatus::Done)
+            .take(30)
+        {
+            items.push(PickItem {
+                label: format!(
+                    "#{:<3} {:<10} {:<9} {}",
+                    t.id,
+                    t.to.as_deref().unwrap_or("-"),
+                    t.status.label(),
+                    trunc(&t.title, 70)
+                ),
+                detail: t.note.clone().unwrap_or_else(|| format!("de {}", t.from)),
+                action: Action::Help,
+                enabled: false,
+            });
+        }
+        for m in team::delivered_to(&dir, team::USER, 20) {
+            items.push(PickItem {
+                label: format!(
+                    "✉ {:<10} {}",
+                    m.from,
+                    trunc(&m.text.split_whitespace().collect::<Vec<_>>().join(" "), 80)
+                ),
+                detail: m.text.clone(),
+                action: Action::Help,
+                enabled: false,
+            });
+        }
+        let title = format!(
+            " Equipo {} · roles, tareas abiertas y mensajes para ti ",
+            rt.team.name()
+        );
+        if let Some(rt) = self.team.as_mut() {
+            rt.unread = 0;
+        }
+        self.mode = Mode::Picker(Picker {
+            title,
+            items,
+            filter: String::new(),
+            sel: 0,
+            wide: true,
+        });
+    }
 }

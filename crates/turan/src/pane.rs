@@ -26,6 +26,8 @@ pub struct Pane {
     pub scroll: usize,
     /// Comando lanzado al abrir (para guardar el workspace).
     pub command: Option<String>,
+    /// Identificador único que el panel exporta como `TURAN_PANE`.
+    pub key: String,
 }
 
 pub struct SpawnOpts<'a> {
@@ -61,6 +63,13 @@ impl Pane {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "turan");
         cmd.env("TURAN", "1");
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let key = format!(
+            "{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        cmd.env("TURAN_PANE", &key);
         for (k, v) in o.env {
             cmd.env(k, v);
         }
@@ -121,6 +130,7 @@ impl Pane {
             size: (rows, cols),
             scroll: 0,
             command: o.command.clone(),
+            key,
         };
         if let Some(c) = o.command.as_deref().filter(|c| !c.trim().is_empty()) {
             pane.write(format!("{c}\r").as_bytes());
@@ -173,17 +183,18 @@ impl Pane {
         self.last_output.lock().unwrap().elapsed()
     }
 
-    /// Texto de las últimas líneas visibles (para detectar "espera input").
-    pub fn tail_text(&self, lines: u16) -> String {
+    /// Texto de las últimas `lines` líneas con contenido (para detectar "espera input").
+    /// Se saltan las líneas en blanco del final: un diálogo arriba de la pantalla cuenta.
+    pub fn tail_text(&self, lines: usize) -> String {
         let p = self.parser.lock().unwrap();
         let screen = p.screen();
-        let (rows, cols) = screen.size();
-        let start = rows.saturating_sub(lines);
-        screen
-            .rows(0, cols)
-            .skip(start as usize)
-            .collect::<Vec<_>>()
-            .join("\n")
+        let (_, cols) = screen.size();
+        let mut rows: Vec<String> = screen.rows(0, cols).collect();
+        while rows.last().is_some_and(|r| r.trim().is_empty()) {
+            rows.pop();
+        }
+        let start = rows.len().saturating_sub(lines);
+        rows[start..].join("\n")
     }
 
     pub fn bracketed_paste(&self) -> bool {

@@ -5,6 +5,7 @@
 //! - [`workspace`]: workspaces persistentes con sus pestañas.
 //! - [`detect`]: detección de agentes en ejecución a partir de los procesos del sistema.
 //! - [`events`]: bus de eventos en disco alimentado por hooks (`turan hook …`).
+//! - [`team`]: equipos de agentes (roles, buzón y tablero de tareas compartidos).
 //! - [`usage`]: estadísticas de uso de modelos leídas de los registros locales de cada harness.
 
 pub mod config;
@@ -12,6 +13,7 @@ pub mod detect;
 pub mod events;
 pub mod harness;
 pub mod paths;
+pub mod team;
 pub mod usage;
 pub mod workspace;
 

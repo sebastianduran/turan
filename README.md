@@ -27,6 +27,7 @@ Claude Code · Codex · OpenCode · Gemini CLI · Antigravity · Qwen Code · Op
 - **Panel de agentes en vivo.** Detecta cualquier agente que esté corriendo en tu máquina, dentro o fuera de turan, y muestra su estado: *trabajando*, *espera input* o *inactivo*, junto con CPU, RAM, tiempo y pestaña.
 - **Retomar agentes de otras ventanas.** Elige un agente que corre en VS Code o en otra terminal y continúa su conversación en una pestaña de turan, bifurcándola o trayéndola entera.
 - **Uso de modelos.** Tokens, coste y límites del plan por modelo, día y proyecto, leídos de los historiales locales de Claude Code, Codex, OpenCode, Gemini CLI y Qwen Code. Sin claves ni red.
+- **Equipos de agentes.** Declara roles en `equipo.toml` (CEO, CTO, CMO…), cada uno con su agente, y `turan team up` los abre en pestañas. Se reparten tareas y se escriben mensajes con `turan task` y `turan send`, y turan entrega cada mensaje cuando su destinatario está libre.
 - **Avisos.** Cuando un agente de otra pestaña termina o te pide permiso, la pestaña se marca y aparece un aviso.
 - **Workspaces.** Guarda conjuntos de pestañas (carpeta + comando + división de paneles) y ábrelos con `turan -w nombre`.
 - **Cualquier harness.** Trae 15 integrados, y añadir otro es un bloque TOML.
@@ -98,6 +99,11 @@ turan harnesses            # harnesses soportados y cuáles tienes instalados
 turan usage                # uso de modelos de los últimos 30 días (-d 1 = hoy, --json)
 turan sessions             # historial de conversaciones de los agentes (filtra: turan sessions api)
 turan resume 3b5d2963      # entra en una sesión, en su carpeta (--fork para bifurcarla)
+turan team init           # crea un equipo.toml de ejemplo
+turan team up             # abre el equipo: una pestaña por rol
+turan team status         # qué hace cada rol, tareas y mensajes
+turan send cto "revisa el login"   # mensaje a un rol (o a `usuario`)
+turan task add "Montar la API" --to cto
 turan ws new api --root ~/code/api
 turan ws add-tab api agente --cmd claude --split ""
 turan ws list
@@ -114,6 +120,7 @@ turan init                 # crea config.toml y muestra las rutas
 | `v`, `o`, `x` | dividir · cambiar de panel · cerrar panel |
 | `g` / `Tab` | enfocar el panel de agentes (↑↓; Enter salta a su pestaña o, si es externo, lo retoma) |
 | `s` | sesiones de los agentes: escribe para filtrar, Enter para retomar o bifurcar |
+| `e` | equipo: roles, tareas abiertas y mensajes para ti |
 | `u` | uso de modelos (1-3 cambia el periodo, r recarga) |
 | `b` | mostrar/ocultar la barra de agentes |
 | `w`, `W`, `S` | cambiar · crear · guardar workspace |
@@ -223,6 +230,63 @@ waiting_patterns = ["continue?"]     # texto que indica que espera input
 
 Un `id` existente sustituye al integrado; así puedes, por ejemplo, cambiar el comando de `claude`.
 
+## Equipos de agentes
+
+Varios agentes trabajan en el mismo proyecto, cada uno con un rol, como en una empresa: el CEO
+reparte el trabajo y los demás lo hacen y le informan. Cada rol puede usar un agente distinto.
+
+```bash
+cd mi-proyecto
+turan team init      # crea equipo.toml con un ejemplo (CEO, CTO, CMO)
+turan team up        # abre una pestaña por rol y le da a cada agente sus instrucciones
+```
+
+```toml
+# equipo.toml
+goal = "Lanzar la web de reservas del restaurante."
+
+[[role]]
+id = "ceo"
+agent = "claude"
+prompt = "Diriges el equipo: conviertes el objetivo en tareas, las repartes y revisas."
+
+[[role]]
+id = "cto"
+agent = "codex"            # id de un harness o un comando completo
+reports_to = "ceo"
+worktree = true            # su propia rama (equipo/cto) en .turan/worktrees/cto
+prompt = "Arquitectura, código y pruebas."
+
+[[role]]
+id = "cmo"
+agent = "gemini"
+reports_to = "ceo"
+cwd = "marketing"
+prompt = "Textos de la web y plan de lanzamiento."
+```
+
+Cómo se coordinan:
+
+- **Instrucciones.** Al abrir el equipo, turan escribe a cada agente su rol, quién es quién y
+  cómo usar los comandos del equipo (`.turan/roles/<id>.md`). El rol sin `reports_to` recibe el
+  objetivo y empieza a repartir tareas.
+- **Mensajes.** `turan send <rol> "texto"` deja el mensaje en el buzón, y turan lo escribe en la
+  pestaña del destinatario como `[de ceo] texto` cuando ese agente está libre. Nunca lo escribe
+  mientras trabaja, mientras muestra un diálogo de permisos ni mientras tú tecleas en su pestaña.
+  Los mensajes a `usuario` te llegan como aviso y en la vista de equipo (`Ctrl+A e`).
+- **Tareas.** `turan task add "título" --to <rol>` crea la tarea y avisa al rol asignado.
+  `task start`, `task done --note` y `task block --note` actualizan el tablero y avisan a quien
+  la creó. `turan task list` muestra el tablero.
+- **Esperas.** `turan wait <rol>` vuelve cuando ese rol ha recibido sus mensajes y ha terminado
+  su turno, para scripts o para un agente que no pueda avanzar sin otro.
+- **Sin pisarse.** Con `worktree = true`, el rol trabaja en su propio worktree y rama de git.
+
+Todo lo compartido vive en `.turan/` (buzón, `tasks.json`, `state.json`), con un `.gitignore`
+propio para que no acabe en el repositorio. Funciona con cualquier agente porque turan escribe
+en su terminal como lo harías tú. Cada agente sigue pidiendo sus permisos de siempre, así que
+permite los comandos `turan` en el agente para que trabaje sin pararse (en Claude Code:
+`--allowedTools "Bash(turan:*)"`).
+
 ## Workspaces
 
 ```toml
@@ -256,14 +320,14 @@ code --install-extension turan-0.3.0.vsix
 
 ```
 crates/
-  turan-core/   config, harnesses, workspaces, detección de agentes, eventos (sin UI)
+  turan-core/   config, harnesses, workspaces, equipos, detección de agentes, eventos (sin UI)
   turan/        binario: TUI (ratatui), PTY (portable-pty) + vt100, CLI (clap)
 editors/
   vscode/       extensión: árbol de agentes y workspaces, perfil de terminal
 ```
 
 - **PTY**: `portable-pty` (ConPTY / openpty) y un hilo lector por panel que alimenta un parser `vt100`.
-- **Detección**: `sysinfo` recorre los procesos, los compara con el registro de harnesses, agrupa los subprocesos y atribuye cada agente al panel cuyo shell es su antecesor.
+- **Detección**: `sysinfo` recorre los procesos, los compara con el registro de harnesses, agrupa los subprocesos y atribuye cada agente al panel cuyo shell es su antecesor o, si la cadena de padres se rompe (Git Bash en Windows), por la variable `TURAN_PANE` que hereda de su panel.
 - **Estado**: salida reciente del panel → *trabajando*; texto de confirmación en pantalla o hook `Notification` → *espera input*; si no, *inactivo*.
 
 ## Firma de código

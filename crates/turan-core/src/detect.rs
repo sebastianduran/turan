@@ -42,6 +42,9 @@ pub struct PaneRef {
     pub tab: usize,
     pub pane: usize,
     pub tab_name: String,
+    /// Valor de `TURAN_PANE` en el entorno del panel. Sirve cuando la cadena de padres se
+    /// rompe (Git Bash en Windows lanza los programas desde procesos intermedios que terminan).
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +144,24 @@ impl Detector {
             }
         }
 
+        // Agentes sin panel por la cadena de padres: se busca `TURAN_PANE` en su entorno
+        // (se lee solo para ellos, y una vez por proceso).
+        let orphans: Vec<Pid> = matched
+            .keys()
+            .filter(|&&pid| {
+                let anc = self.ancestors(pid);
+                !panes.iter().any(|r| anc.contains(&r.pid))
+            })
+            .map(|&pid| Pid::from_u32(pid))
+            .collect();
+        if !orphans.is_empty() && !panes.is_empty() {
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&orphans),
+                false,
+                ProcessRefreshKind::nothing().with_environ(UpdateKind::OnlyIfNotSet),
+            );
+        }
+
         let mut out = Vec::new();
         for (&pid, &hi) in &matched {
             let ancestors = self.ancestors(pid);
@@ -169,7 +190,15 @@ impl Detector {
                 _ => AgentStatus::Idle,
             };
 
-            let pane = panes.iter().find(|r| ancestors.contains(&r.pid));
+            let pane = panes
+                .iter()
+                .find(|r| ancestors.contains(&r.pid))
+                .or_else(|| {
+                    let key = p.environ().iter().find_map(|e| {
+                        e.to_str()?.strip_prefix("TURAN_PANE=").map(str::to_string)
+                    })?;
+                    panes.iter().find(|r| r.key == key)
+                });
             out.push(AgentInfo {
                 id: format!("{}:{pid}", h.id),
                 harness: h.id.clone(),
